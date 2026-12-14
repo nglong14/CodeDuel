@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/nglong14/CodeDuel/internal/config"
 	"github.com/nglong14/CodeDuel/internal/redisx"
 	"github.com/nglong14/CodeDuel/internal/submission"
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 const (
@@ -79,7 +81,7 @@ func (s *service) run(ctx context.Context) error {
 	}
 }
 
-func (s *service) tick(ctx context.Context) error {
+func (s *service) tick(ctx context.Context) (resultErr error) {
 	if s == nil || s.pool == nil {
 		return errors.New("reaper tick: missing dependency")
 	}
@@ -96,6 +98,13 @@ func (s *service) tick(ctx context.Context) error {
 	if !acquired {
 		return nil
 	}
+	ctx, span := telemetry.Tracer.Start(ctx, "reaper.recover")
+	defer func() {
+		if resultErr != nil {
+			span.SetStatus(codes.Error, "recovery pass failed")
+		}
+		span.End()
+	}()
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), unlockTimeout)
 		defer cancel()

@@ -1,7 +1,7 @@
 # Local development orchestration for the CodeDuel core.
 #
-# This file owns PostgreSQL, Redis, and the non-Judge roles (migrate, gateway,
-# match, reaper). It intentionally does NOT include the Judge: the Judge needs
+# This file owns PostgreSQL, Redis, telemetry, and the non-Judge roles (migrate,
+# gateway, match, reaper). It intentionally does NOT include the Judge: the Judge needs
 # host Docker daemon access, which is effectively host-root, and must be kept on
 # a dedicated host (see deploy/docker-compose.judge.yml and the README security
 # boundary). Local roles intentionally run from a pinned Go image with the source
@@ -26,6 +26,12 @@ x-go-runner: &go-runner
     - go-mod-cache:/cache/mod
     - go-build-cache:/cache/build
   restart: unless-stopped
+
+x-telemetry-env: &telemetry-env
+  <<: *go-runner-env
+  CODEDUEL_METRICS_ADDR: ":9464"
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: http://tempo:4318/v1/traces
+  OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: http://loki:3100/otlp/v1/logs
 
 services:
   postgres:
@@ -72,6 +78,7 @@ services:
 
   gateway:
     <<: *go-runner
+    environment: *telemetry-env
     command: ["go", "run", "./cmd/codeduel", "--role=gateway"]
     ports:
       - "8080:8080"
@@ -93,6 +100,7 @@ services:
 
   match:
     <<: *go-runner
+    environment: *telemetry-env
     command: ["go", "run", "./cmd/codeduel", "--role=match"]
     depends_on:
       postgres:
@@ -106,6 +114,7 @@ services:
 
   reaper:
     <<: *go-runner
+    environment: *telemetry-env
     command: ["go", "run", "./cmd/codeduel", "--role=reaper"]
     depends_on:
       postgres:
@@ -117,9 +126,50 @@ services:
     networks:
       - codeduel-core
 
+  prometheus:
+    image: prom/prometheus:v3.5.1
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - codeduel-core
+      - judge-telemetry
+
+  tempo:
+    image: grafana/tempo:2.8.2
+    command: ["-config.file=/etc/tempo.yml"]
+    volumes:
+      - ./observability/tempo.yml:/etc/tempo.yml:ro
+    ports:
+      - "127.0.0.1:4318:4318"
+    networks:
+      - codeduel-core
+      - judge-telemetry
+
+  loki:
+    image: grafana/loki:3.5.5
+    command: ["-config.file=/etc/loki/local-config.yaml"]
+    volumes:
+      - ./observability/loki.yml:/etc/loki/local-config.yaml:ro
+    ports:
+      - "127.0.0.1:3100:3100"
+    networks:
+      - codeduel-core
+      - judge-telemetry
+
+  grafana:
+    image: grafana/grafana:12.1.1
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./observability/datasources.yml:/etc/grafana/provisioning/datasources/codeduel.yml:ro
+    networks:
+      - codeduel-core
+
 networks:
   codeduel-core:
     name: codeduel-core
+  judge-telemetry:
+    name: codeduel-judge-telemetry
 
 volumes:
   postgres_data:

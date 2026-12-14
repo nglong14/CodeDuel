@@ -9,9 +9,12 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/redisx"
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 const (
@@ -71,9 +74,12 @@ func (s *service) step(ctx context.Context) time.Duration {
 		return s.pollInterval
 	}
 
+	ctx, span := telemetry.Tracer.Start(ctx, "match.create")
+	defer span.End()
 	players := [2]redisx.QueueMember{pair[0].Member, pair[1].Member}
 	created, err := s.create(ctx, players)
 	if err != nil {
+		span.SetStatus(codes.Error, "match creation failed")
 		var activeErr *ActiveMatchConflictError
 		var missingErr *MissingPlayersError
 		hasActive := errors.As(err, &activeErr)
@@ -93,12 +99,15 @@ func (s *service) step(ctx context.Context) time.Duration {
 		return s.retryInterval
 	}
 
+	telemetry.MatchesCreated.Add(ctx, 1)
+	span.SetAttributes(attribute.String("match.id", created.MatchID.String()))
 	payload, err := s.encode(proto.TypeMatchStart, proto.MatchStartData{
 		MatchID:   created.MatchID.String(),
 		ProblemID: created.ProblemID.String(),
 		Deadline:  created.Deadline,
 	})
 	if err != nil {
+		span.SetStatus(codes.Error, "match notification encoding failed")
 		s.logger.Error("encode match start failed", "match_id", created.MatchID, "err", err)
 		return s.retryInterval
 	}
@@ -114,7 +123,7 @@ func (s *service) step(ctx context.Context) time.Duration {
 			)
 		}
 	}
-	s.logger.Info("match created",
+	s.logger.InfoContext(ctx, "match created",
 		"match_id", created.MatchID,
 		"problem_id", created.ProblemID,
 		"player_1", players[0].UserID,
@@ -122,6 +131,7 @@ func (s *service) step(ctx context.Context) time.Duration {
 		"deadline", created.Deadline,
 	)
 	if publishFailed {
+		span.SetStatus(codes.Error, "match notification failed")
 		return s.retryInterval
 	}
 	return 0

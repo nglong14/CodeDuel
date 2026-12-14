@@ -6,6 +6,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 type leaseAction struct {
@@ -123,8 +125,10 @@ func (s *service) reclaimLeases(ctx context.Context, conn *pgxpool.Conn) error {
 			return fmt.Errorf("reclaim leases: unknown action %q", action.Kind)
 		}
 	}
+	telemetry.CountReaperActions(ctx, "lease_reset", reset)
+	telemetry.CountReaperActions(ctx, "lease_poisoned", poisoned)
 	if reset > 0 || len(events) > 0 {
-		s.logger.Info("reclaimed expired leases", "reset", reset, "poisoned", poisoned)
+		s.logger.InfoContext(ctx, "reclaimed expired leases", "reset", reset, "poisoned", poisoned)
 	}
 	return s.publishEvents(ctx, events)
 }
