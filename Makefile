@@ -1,5 +1,6 @@
 COMPOSE_FILE := deploy/docker-compose.yml
 COMPOSE_JUDGE_FILE := deploy/docker-compose.judge.yml
+COMPOSE_JUDGE_TELEMETRY_FILE := deploy/docker-compose.judge.telemetry.yml
 BINARY := bin/codeduel
 GO := go
 GOLANGCI_LINT_VERSION := v2.12.2
@@ -13,9 +14,9 @@ DEV_SEED_FILE := deploy/dev/seed_users.sql
 
 help:
 	@echo "CodeDuel targets:"
-	@echo "  make up            Start the core stack (Postgres, Redis, migrate, gateway, match, reaper)"
+	@echo "  make up            Start the core stack and observability services"
 	@echo "  make up-infra      Start only Postgres + Redis"
-	@echo "  make up-judge      Start the standalone Judge (requires 'make sandbox-images')"
+	@echo "  make up-judge      Start the dev Judge after 'make up' and 'make sandbox-images'"
 	@echo "  make down          Stop the core stack"
 	@echo "  make down-judge    Stop the Judge"
 	@echo "  make logs          Tail core compose logs"
@@ -50,19 +51,19 @@ up-infra:
 	docker compose -f $(COMPOSE_FILE) up -d --wait postgres redis
 
 up-judge:
-	docker compose -f $(COMPOSE_JUDGE_FILE) up -d
+	docker compose -f $(COMPOSE_JUDGE_FILE) -f $(COMPOSE_JUDGE_TELEMETRY_FILE) up -d
 
 down:
 	docker compose -f $(COMPOSE_FILE) down
 
 down-judge:
-	docker compose -f $(COMPOSE_JUDGE_FILE) down
+	docker compose -f $(COMPOSE_JUDGE_FILE) -f $(COMPOSE_JUDGE_TELEMETRY_FILE) down
 
 logs:
 	docker compose -f $(COMPOSE_FILE) logs -f
 
 logs-judge:
-	docker compose -f $(COMPOSE_JUDGE_FILE) logs -f
+	docker compose -f $(COMPOSE_JUDGE_FILE) -f $(COMPOSE_JUDGE_TELEMETRY_FILE) logs -f
 
 deps:
 	$(GO) mod download
@@ -80,6 +81,7 @@ lint:
 compose-check:
 	docker compose -f $(COMPOSE_FILE) config --quiet
 	docker compose -f $(COMPOSE_JUDGE_FILE) config --quiet
+	docker compose -f $(COMPOSE_JUDGE_FILE) -f $(COMPOSE_JUDGE_TELEMETRY_FILE) config --quiet
 
 k8s-check:
 	@which kubectl >/dev/null || { echo "kubectl not found"; exit 1; }
@@ -134,8 +136,8 @@ seed-dev:
 		psql -v ON_ERROR_STOP=1 -U codeduel -d codeduel < $(DEV_SEED_FILE)
 
 reset:
+	docker compose -f $(COMPOSE_JUDGE_FILE) -f $(COMPOSE_JUDGE_TELEMETRY_FILE) down -v --remove-orphans
 	docker compose -f $(COMPOSE_FILE) down -v --remove-orphans
-	docker compose -f $(COMPOSE_JUDGE_FILE) down -v --remove-orphans
 
 INFRA_DIR := infra
 INFRA_VENV := $(INFRA_DIR)/.venv

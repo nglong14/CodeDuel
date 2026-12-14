@@ -57,6 +57,17 @@ func run(roleName, direction string) error {
 		return runMigrate(ctx, cfg, logger, direction)
 	}
 
+	telemetry, err := app.StartTelemetry(ctx, cfg.Telemetry, roleName, logger)
+	if err != nil {
+		return fmt.Errorf("initialize telemetry: %w", err)
+	}
+	defer func() {
+		if err := telemetry.Close(); err != nil {
+			slog.Warn("shutdown telemetry", "role", roleName, "err", err)
+		}
+	}()
+	logger = telemetry.Logger(logger)
+
 	deps, err := app.NewDependencies(ctx, cfg, logger)
 	if err != nil {
 		return fmt.Errorf("initialize dependencies: %w", err)

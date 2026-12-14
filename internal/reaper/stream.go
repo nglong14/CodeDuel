@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/nglong14/CodeDuel/internal/redisx"
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 func (s *service) sweepStream(ctx context.Context, conn *pgxpool.Conn) error {
@@ -68,9 +69,11 @@ func (s *service) handleReclaimedJob(ctx context.Context, conn *pgxpool.Conn, jo
 	}
 	switch status {
 	case "pending", "completed":
+		ctx = telemetry.Extract(ctx, job.Trace)
 		if err := s.dispatcher.Dispatch(ctx, job.SubmissionID); err != nil {
 			return fmt.Errorf("dispatch replacement job %s: %w", job.SubmissionID, err)
 		}
+		telemetry.CountReaperActions(ctx, "stream_redispatched", 1)
 		return s.queue.Finalize(ctx, job.EntryID)
 	case "running":
 		return nil

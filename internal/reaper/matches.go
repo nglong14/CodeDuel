@@ -8,6 +8,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 func decideTiebreakWinner(players [2]uuid.UUID, scores [2]int) uuid.NullUUID {
@@ -73,8 +75,9 @@ func (s *service) finalizeMatches(ctx context.Context, conn *pgxpool.Conn) error
 		return fmt.Errorf("finalize matches: commit transaction: %w", err)
 	}
 	if finalized > 0 {
-		s.logger.Info("finalized expired matches", "count", finalized)
+		s.logger.InfoContext(ctx, "finalized expired matches", "count", finalized)
 	}
+	telemetry.CountReaperActions(ctx, "match_finalized", finalized)
 	return s.publishEvents(ctx, events)
 }
 

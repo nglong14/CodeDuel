@@ -12,10 +12,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/redisx"
 	"github.com/nglong14/CodeDuel/internal/submission"
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 const (
@@ -106,13 +109,15 @@ func (c *conn) closeSetupFailure() {
 	c.close()
 }
 
-func (c *conn) Send(msg []byte) {
+func (c *conn) Send(msg []byte) bool {
 	select {
 	case c.send <- msg:
+		return true
 	case <-c.closed:
 	default:
 		c.close()
 	}
+	return false
 }
 
 func (c *conn) write(messageType int, data []byte) error {
@@ -271,7 +276,10 @@ func (c *conn) handleInbound(raw []byte) ([]byte, error) {
 		}
 		matchID, _ := uuid.Parse(intent.submission.MatchID)
 		requestID, _ := uuid.Parse(intent.submission.RequestID)
-		submissionID, err := c.acceptSubmission(c.ctx, submission.Request{
+		ctx, span := telemetry.Tracer.Start(c.ctx, "gateway.submit_code")
+		defer span.End()
+		span.SetAttributes(attribute.String("match.id", matchID.String()))
+		submissionID, err := c.acceptSubmission(ctx, submission.Request{
 			PlayerID:  c.userID,
 			MatchID:   matchID,
 			RequestID: requestID,
@@ -279,9 +287,11 @@ func (c *conn) handleInbound(raw []byte) ([]byte, error) {
 			Code:      intent.submission.Code,
 		})
 		if err != nil {
-			c.logger.Warn("accept submission failed", "user_id", c.userID, "err", err)
+			span.SetStatus(codes.Error, "submission rejected")
+			c.logger.WarnContext(ctx, "accept submission failed", "user_id", c.userID, "err", err)
 			return encodeSubmissionError(err, intent.submission.RequestID)
 		}
+		span.SetAttributes(attribute.String("submission.id", submissionID.String()))
 		return proto.Encode(proto.TypeJudging, proto.JudgingData{
 			RequestID:    intent.submission.RequestID,
 			SubmissionID: submissionID.String(),

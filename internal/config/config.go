@@ -12,15 +12,16 @@ import (
 )
 
 type Config struct {
-	AppEnv   string
-	Auth     AuthConfig
-	Postgres PostgresConfig
-	Redis    RedisConfig
-	Match    MatchConfig
-	Log      LogConfig
-	Gateway  GatewayConfig
-	Judge    JudgeConfig
-	Reaper   ReaperConfig
+	AppEnv    string
+	Auth      AuthConfig
+	Postgres  PostgresConfig
+	Redis     RedisConfig
+	Match     MatchConfig
+	Log       LogConfig
+	Telemetry TelemetryConfig
+	Gateway   GatewayConfig
+	Judge     JudgeConfig
+	Reaper    ReaperConfig
 }
 
 type PostgresConfig struct {
@@ -41,6 +42,12 @@ type MatchConfig struct {
 type LogConfig struct {
 	Level  string
 	Format string
+}
+
+type TelemetryConfig struct {
+	MetricsAddr    string
+	TracesEndpoint string
+	LogsEndpoint   string
 }
 
 type GatewayConfig struct {
@@ -206,6 +213,11 @@ func Load() (*Config, error) {
 		Log: LogConfig{
 			Level:  strings.ToLower(envOr("LOG_LEVEL", "info")),
 			Format: strings.ToLower(envOr("LOG_FORMAT", "text")),
+		},
+		Telemetry: TelemetryConfig{
+			MetricsAddr:    os.Getenv("CODEDUEL_METRICS_ADDR"),
+			TracesEndpoint: os.Getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"),
+			LogsEndpoint:   os.Getenv("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"),
 		},
 		Gateway: GatewayConfig{
 			Addr:      envOr("GATEWAY_ADDR", ":8080"),

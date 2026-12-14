@@ -9,10 +9,17 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/propagation"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 const (
 	judgeJobSchemaVersion  = "1"
+	tracedJudgeJobVersion  = "2"
 	maxJudgeReadBlock      = 250 * time.Millisecond
 	finalizeJudgeJobSource = `
 local acknowledged = redis.call('XACK', KEYS[1], ARGV[1], ARGV[2])
@@ -34,6 +41,7 @@ type JudgeJob struct {
 	EntryID      string
 	SubmissionID uuid.UUID
 	DecodeErr    error
+	Trace        propagation.MapCarrier
 }
 
 // JudgeQueue owns the versioned Redis Stream contract for Judge jobs.
@@ -56,7 +64,7 @@ func (q *JudgeQueue) EnsureGroup(ctx context.Context) error {
 	return nil
 }
 
-// Enqueue adds only the versioned submission ID, keeping PostgreSQL authoritative.
+// Enqueue carries the submission ID and optional trace metadata.
 func (q *JudgeQueue) Enqueue(ctx context.Context, submissionID uuid.UUID) (string, error) {
 	if q == nil || q.client == nil {
 		return "", errors.New("enqueue judge job: missing Redis client")
@@ -64,14 +72,23 @@ func (q *JudgeQueue) Enqueue(ctx context.Context, submissionID uuid.UUID) (strin
 	if submissionID == uuid.Nil {
 		return "", errors.New("enqueue judge job: missing submission ID")
 	}
-	entryID, err := q.client.XAdd(ctx, &redis.XAddArgs{
-		Stream: JudgeJobsKey,
-		Values: map[string]any{
-			"schema_version": judgeJobSchemaVersion,
-			"submission_id":  submissionID.String(),
-		},
-	}).Result()
+	ctx, span := telemetry.Tracer.Start(ctx, "submission.enqueue",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(attribute.String("submission.id", submissionID.String())))
+	defer span.End()
+	fields := map[string]any{
+		"schema_version": judgeJobSchemaVersion,
+		"submission_id":  submissionID.String(),
+	}
+	if carrier := telemetry.Inject(ctx); len(carrier) != 0 {
+		fields["schema_version"] = tracedJudgeJobVersion
+		for key, value := range carrier {
+			fields[key] = value
+		}
+	}
+	entryID, err := q.client.XAdd(ctx, &redis.XAddArgs{Stream: JudgeJobsKey, Values: fields}).Result()
 	if err != nil {
+		span.SetStatus(codes.Error, "enqueue failed")
 		return "", fmt.Errorf("enqueue judge job: %w", err)
 	}
 	return entryID, nil
@@ -190,12 +207,8 @@ func (q *JudgeQueue) Finalize(ctx context.Context, entryID string) error {
 
 func decodeJudgeJob(message redis.XMessage) JudgeJob {
 	job := JudgeJob{EntryID: message.ID}
-	if len(message.Values) != 2 {
-		job.DecodeErr = fmt.Errorf("invalid judge job fields: got %d, want 2", len(message.Values))
-		return job
-	}
 	version, ok := judgeJobField(message.Values, "schema_version")
-	if !ok || version != judgeJobSchemaVersion {
+	if !ok || (version != judgeJobSchemaVersion && version != tracedJudgeJobVersion) {
 		job.DecodeErr = errors.New("invalid judge job schema version")
 		return job
 	}
@@ -209,7 +222,24 @@ func decodeJudgeJob(message redis.XMessage) JudgeJob {
 		job.DecodeErr = errors.New("invalid judge job submission ID")
 		return job
 	}
+	for key := range message.Values {
+		switch key {
+		case "schema_version", "submission_id":
+			continue
+		case "traceparent", "tracestate":
+			if version == tracedJudgeJobVersion {
+				continue
+			}
+		}
+		job.DecodeErr = errors.New("unexpected judge job field")
+		return job
+	}
 	job.SubmissionID = submissionID
+	if version == tracedJudgeJobVersion {
+		parent, _ := judgeJobField(message.Values, "traceparent")
+		state, _ := judgeJobField(message.Values, "tracestate")
+		job.Trace = propagation.MapCarrier{"traceparent": parent, "tracestate": state}
+	}
 	return job
 }
 

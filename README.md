@@ -19,7 +19,7 @@ Configuration loads `.env` if present. If you do not already have one, copy the 
 cp .env.example .env
 ```
 
-1. Start PostgreSQL, Redis, migrations, Gateway, Match, and Reaper:
+1. Start PostgreSQL, Redis, migrations, Gateway, Match, Reaper, and the observability services.
 
    ```sh
    make up
@@ -62,7 +62,18 @@ The fixture CLI commands mint development JWTs using `JWT_SECRET`; they are not 
 go run ./tools/duelcli -url ws://localhost:8080/ws -token '<token>'
 ```
 
-Stop services with `make down` and `make down-judge`; these preserve volumes. **`make migrate-down` rolls back migrations, and `make reset` removes development volumes and data.**
+Stop services with `make down-judge` followed by `make down` to preserve database and Redis volumes. **`make migrate-down` rolls back migrations, and `make reset` removes development volumes and data.**
+
+### Verify local telemetry
+
+1. Start the stack and play a duel using the steps above. For the seeded Two Sum problem, a Python solution reads `n` and the target on the first line, then the numbers on the second line, and prints the matching zero-based indices in ascending order.
+2. Open Grafana at `http://127.0.0.1:3000` and sign in with the local default `admin` / `admin`. In Explore, select Prometheus and query `up{job=~"gateway|match|judge|reaper"}`. All four values should be `1`. After the duel, check `codeduel_submissions_accepted_total`, `codeduel_matches_created_total`, and `codeduel_judge_execution_duration_seconds_count`.
+3. In Explore, select Tempo and search for service `codeduel-gateway` and span `gateway.submit_code`. Open the submission trace and check for `submission.enqueue`, `judge.execute`, `judge.result.publish`, and `gateway.result.enqueue`. Match creation and delayed dispatch from PostgreSQL start separate traces. Use the submission ID on the spans to find a delayed dispatch.
+4. Copy the trace ID and query Loki with `{service_name="codeduel-judge"} | trace_id="<trace-id>"`. Pad the ID on the left with zeros if Tempo displays fewer than 32 hex characters. Look for `submission completed` for the successful submission.
+
+For a host-run role, set `CODEDUEL_METRICS_ADDR=127.0.0.1:9464` and choose a distinct port for each additional role. Use `curl http://127.0.0.1:9464/metrics` for a local scrape check. To send telemetry to the Compose backends, set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces` and `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:3100/otlp/v1/logs`. Each setting enables its own signal. The bundled Prometheus targets are the Compose services.
+
+`make up-judge` uses the development telemetry network created by `make up`. For a standalone Judge deployment, use `docker compose -f deploy/docker-compose.judge.yml up -d` with the appropriate data store addresses. Deploy updated Judge, Reaper, and Gateway readers before enabling trace export on Redis message producers in an existing environment. Keep the updated readers running while any traced jobs remain in Redis.
 
 ### Run roles directly on the host
 

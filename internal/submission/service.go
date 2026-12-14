@@ -10,6 +10,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 var (
@@ -116,6 +118,7 @@ func (s *Service) Accept(ctx context.Context, request Request) (uuid.UUID, error
 	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("commit submission: %w", err)
 	}
+	telemetry.SubmissionsAccepted.Add(ctx, 1)
 	if s.dispatcher != nil {
 		// The submission is durable even when Redis is unavailable; Match will recover it.
 		_ = s.dispatcher.Dispatch(ctx, id)
