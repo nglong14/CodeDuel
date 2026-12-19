@@ -1,0 +1,99 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codeduel.local/schemas/events/judge.completed.v1.schema.json",
+  "title": "judge.completed.v1",
+  "description": "Published once per recipient when judging reaches a terminal submission result. The payload reuses the existing result payload and adds recipient_id for routing. Additive optional fields are allowed within v1.",
+  "type": "object",
+  "required": [
+    "event_id",
+    "recipient_id",
+    "request_id",
+    "submission_id",
+    "match_id",
+    "player_id",
+    "verdict",
+    "tests_passed",
+    "total_tests",
+    "failure_kind"
+  ],
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Stable per-recipient UUIDv5 that identifies this logical event across retries."
+    },
+    "recipient_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "User ID that should receive the result notification."
+    },
+    "request_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Client submission request UUID used for idempotency."
+    },
+    "submission_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "submissions.id that was judged."
+    },
+    "match_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "matches.id containing the submission."
+    },
+    "player_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Player who submitted the code."
+    },
+    "verdict": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail",
+        "error",
+        "timeout",
+        "failed"
+      ]
+    },
+    "tests_passed": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "total_tests": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "winner_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Match winner when one has been established; omitted otherwise."
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "win",
+        "loss"
+      ],
+      "description": "Recipient-specific outcome when a winner exists; omitted otherwise."
+    },
+    "failure_kind": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "description": "Machine-readable failure category, or null when the verdict has no failure kind."
+    }
+  },
+  "dependentRequired": {
+    "winner_id": [
+      "outcome"
+    ],
+    "outcome": [
+      "winner_id"
+    ]
+  },
+  "additionalProperties": true
+}

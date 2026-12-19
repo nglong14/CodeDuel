@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codeduel.local/schemas/events/submission.created.v1.schema.json",
+  "title": "submission.created.v1",
+  "description": "Published when a durable submission is admitted and needs judging. The JSON payload carries only the stable submission ID; Judge loads source, language, tests, players, and match state from PostgreSQL. Additive optional fields are allowed within v1.",
+  "type": "object",
+  "required": [
+    "submission_id"
+  ],
+  "properties": {
+    "submission_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "submissions.id. Also identifies the logical work item across retries."
+    }
+  },
+  "additionalProperties": true
+}

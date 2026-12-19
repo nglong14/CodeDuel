@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://codeduel.local/schemas/events/match.created.v1.schema.json",
+  "title": "match.created.v1",
+  "description": "Published by Match when a duel is created. The payload reuses the match_start fields and adds the recipient list so Gateway can route the existing match_start notification. Additive optional fields are allowed within v1.",
+  "type": "object",
+  "required": [
+    "match_id",
+    "problem_id",
+    "deadline",
+    "recipient_ids"
+  ],
+  "properties": {
+    "match_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "matches.id. Also identifies the logical event across retries."
+    },
+    "problem_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "problems.id selected for the match."
+    },
+    "deadline": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Authoritative match deadline in RFC 3339 format."
+    },
+    "recipient_ids": {
+      "type": "array",
+      "description": "User IDs that receive match_start, replacing Redis channel routing for the broker path.",
+      "minItems": 2,
+      "maxItems": 2,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "format": "uuid"
+      }
+    }
+  },
+  "additionalProperties": true
+}
