@@ -1,4 +1,3 @@
-
 name: Antigravity PR Agent
 
 on:
@@ -14,10 +13,7 @@ permissions:
 jobs:
   agent:
     if: >-
-      contains(
-        fromJSON(vars.AGY_REVIEW_USERS || '[]'),
-        github.actor
-      ) &&
+      contains(fromJSON(vars.AGY_REVIEW_USERS || '[]'), github.actor) &&
       (
         (
           github.event_name == 'pull_request_target' &&
@@ -26,11 +22,8 @@ jobs:
         ) ||
         (
           github.event_name == 'issue_comment' &&
-          github.event.issue.pull_request &&
-          contains(
-            fromJSON('["/agent review","/agent explain","/agent security","/agent test"]'),
-            github.event.comment.body
-          )
+          github.event.issue.pull_request != null &&
+          startsWith(github.event.comment.body, '/agent ')
         )
       )
 
@@ -48,27 +41,36 @@ jobs:
       REMOTE_DIR: /home/agent/workspace/job-${{ github.run_id }}-${{ github.run_attempt }}
 
     steps:
-      - name: Install Docker Sandbox CLI
-        run: |
-          curl -fsSL https://get.docker.com | sudo REPO_ONLY=1 sh
-          sudo apt-get update
-          sudo apt-get install -y docker-sbx
-
-      - name: Authenticate Docker
+      - name: Resolve command
         env:
-          DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
-          DOCKER_USERNAME: ${{ vars.DOCKER_USERNAME }}
+          COMMENT: ${{ github.event.comment.body }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          printf '%s' "$DOCKER_PAT" |
-            sbx login \
-              --username "$DOCKER_USERNAME" \
-              --password-stdin
+          set -euo pipefail
+
+          if [[ "$EVENT_NAME" == "pull_request_target" ]]; then
+            COMMAND=review
+          else
+            # GitHub comments can include trailing CRLF or whitespace.
+            COMMENT=$(printf '%s' "$COMMENT" | tr -d '\r' | sed 's/[[:space:]]*$//')
+
+            case "$COMMENT" in
+              "/agent review")   COMMAND=review ;;
+              "/agent explain")  COMMAND=explain ;;
+              "/agent security") COMMAND=security ;;
+              "/agent test")     COMMAND=test ;;
+              *)
+                echo "Unsupported agent command."
+                exit 1
+                ;;
+            esac
+          fi
+
+          echo "COMMAND=$COMMAND" >> "$GITHUB_ENV"
 
       - name: Prepare PR context
         env:
           GH_TOKEN: ${{ github.token }}
-          COMMENT: ${{ github.event.comment.body }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
 
@@ -81,8 +83,7 @@ jobs:
           jq -r '.head.sha' pr.json > head.txt
           jq -r '.base.sha' pr.json > base.txt
 
-          gh api \
-            "repos/$REPO/pulls/$PR_NUMBER" \
+          gh api "repos/$REPO/pulls/$PR_NUMBER" \
             -H "Accept: application/vnd.github.diff" \
             > pr.diff
 
@@ -91,39 +92,25 @@ jobs:
             exit 1
           fi
 
-          if [[ "$EVENT_NAME" == "pull_request_target" ]]; then
-            COMMAND=review
-          else
-            case "$COMMENT" in
-              "/agent review")   COMMAND=review ;;
-              "/agent explain")  COMMAND=explain ;;
-              "/agent security") COMMAND=security ;;
-              "/agent test")     COMMAND=test ;;
-              *) exit 1 ;;
-            esac
-          fi
-
-          echo "COMMAND=$COMMAND" >> "$GITHUB_ENV"
-
           case "$COMMAND" in
             review)
               TASK="Review for bugs, concurrency issues,
-              performance and reliability.
-              Include severity, file, line and suggested fix."
+              performance and reliability. Include severity,
+              file, line, evidence and suggested fix."
               ;;
             explain)
-              TASK="Explain what this PR changes,
-              affected components, behavior and tradeoffs."
+              TASK="Explain what this PR changes, affected components,
+              behavior changes and tradeoffs."
               ;;
             security)
-              TASK="Identify security vulnerabilities,
-              unsafe input handling, authorization issues
-              and secret exposure."
+              TASK="Identify actionable security vulnerabilities,
+              unsafe input handling, authorization issues and secret exposure."
               ;;
             test)
-              TASK="Identify missing test cases,
-              edge cases and potential regressions."
+              TASK="Identify missing test cases, edge cases
+              and potential regressions."
               ;;
+            *) exit 1 ;;
           esac
 
           cat > request.txt <<EOF
@@ -155,24 +142,40 @@ jobs:
             '.head.sha == $head and .base.sha == $base' \
             current.json > /dev/null
 
+      - name: Install Docker Sandbox CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL https://get.docker.com | sudo REPO_ONLY=1 sh
+          sudo apt-get update
+          sudo apt-get install -y docker-sbx
+          sbx version
+
+      - name: Authenticate Docker
+        env:
+          DOCKER_PAT: ${{ secrets.DOCKER_PAT }}
+          DOCKER_USERNAME: ${{ vars.DOCKER_USERNAME }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$DOCKER_PAT" |
+            sbx login --username "$DOCKER_USERNAME" --password-stdin
+
       - name: Resume cloud sandbox
         id: resume
         run: |
-          sbx --cloud exec "$SANDBOX" \
-            mkdir -p "$REMOTE_DIR"
+          set -euo pipefail
+          sbx --cloud exec "$SANDBOX" mkdir -p "$REMOTE_DIR"
 
       - name: Transfer PR context
         run: |
-          sbx --cloud cp \
-            request.txt \
-            "$SANDBOX:$REMOTE_DIR/request.txt"
+          set -euo pipefail
+          sbx --cloud cp request.txt "$SANDBOX:$REMOTE_DIR/request.txt"
 
       - name: Run Antigravity
         run: |
+          set -euo pipefail
           sbx --cloud exec "$SANDBOX" -- bash -c '
             set -euo pipefail
             cd "$1"
-
             AGY="$HOME/.local/bin/agy"
 
             if ! "$AGY" login --status >/dev/null 2>&1; then
@@ -180,8 +183,7 @@ jobs:
               exit 1
             fi
 
-            "$AGY" \
-              -p "$(cat request.txt)" \
+            "$AGY" -p "$(cat request.txt)" \
               --output-format json \
               --print-timeout 10m \
               > result.json 2> agent.log
@@ -189,9 +191,8 @@ jobs:
 
       - name: Retrieve response
         run: |
-          sbx --cloud cp \
-            "$SANDBOX:$REMOTE_DIR/result.json" \
-            result.json
+          set -euo pipefail
+          sbx --cloud cp "$SANDBOX:$REMOTE_DIR/result.json" result.json
 
           jq -er '
             select(.status == "SUCCESS") |
@@ -227,9 +228,7 @@ jobs:
           } > comment.md
 
           if [[ "$COMMAND" == "review" ]]; then
-            gh api \
-              --silent \
-              --method POST \
+            gh api --silent --method POST \
               "repos/$REPO/pulls/$PR_NUMBER/reviews" \
               -f commit_id="$(cat head.txt)" \
               -f event=COMMENT \
@@ -245,5 +244,4 @@ jobs:
         run: |
           sbx --cloud exec "$SANDBOX" \
             rm -rf -- "$REMOTE_DIR" || true
-
           sbx --cloud stop "$SANDBOX"
