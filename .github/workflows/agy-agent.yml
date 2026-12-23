@@ -28,7 +28,7 @@ jobs:
       )
 
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
 
     concurrency:
       group: agy-${{ vars.AGY_SANDBOX }}
@@ -87,11 +87,6 @@ jobs:
             -H "Accept: application/vnd.github.diff" \
             > pr.diff
 
-          if [[ "$(wc -c < pr.diff)" -gt 60000 ]]; then
-            echo "PR diff too large."
-            exit 1
-          fi
-
           case "$COMMAND" in
             review)
               TASK="Review for bugs, concurrency issues,
@@ -113,7 +108,7 @@ jobs:
             *) exit 1 ;;
           esac
 
-          cat > request.txt <<EOF
+          cat > prompt-header.txt <<EOF
           You are a senior software engineer.
 
           Task: $TASK
@@ -126,13 +121,99 @@ jobs:
           - Do not use external tools.
           - Only make claims supported by the diff.
           - Do not invent findings.
-          - Return GitHub-compatible Markdown.
+          - Return concise GitHub-compatible Markdown.
+          - Review only the part provided. Report file paths and source line numbers when available.
+          - If a file or hunk continues from another part, use the continuation context to locate it.
+          - Do not repeat findings within this part.
 
-          BEGIN PR DIFF
           EOF
 
-          cat pr.diff >> request.txt
-          printf '\nEND PR DIFF\n' >> request.txt
+          python3 - <<'PYTHON'
+          import re
+          from pathlib import Path
+
+          # Keep the whole request below the existing per-call byte budget.
+          header = Path("prompt-header.txt").read_bytes()
+          limit = 60000 - len(header) - 256
+          diff = Path("pr.diff").read_bytes()
+          chunks = []
+          current = bytearray()
+
+          def flush():
+              if current:
+                  chunks.append(bytes(current))
+                  current.clear()
+
+          def take_part(data, capacity):
+              if len(data) <= capacity:
+                  return len(data)
+              # Prefer hunk boundaries, then full lines. For a single very
+              # long line, split at a UTF-8 character boundary.
+              cut = data.rfind(b"\n@@ ", 0, capacity)
+              if cut < capacity // 2:
+                  cut = data.rfind(b"\n", 0, capacity)
+              if cut >= capacity // 2:
+                  return cut + 1
+              cut = capacity
+              while cut > 0 and data[cut] & 0xC0 == 0x80:
+                  cut -= 1
+              return cut
+
+          def split_large_file(file):
+              # Large individual files may span several requests. Retain the
+              # file path and previous hunk header as context for continuations.
+              filename = file.split(b"\n", 1)[0]
+              offset = 0
+              while offset < len(file):
+                  prefix = b""
+                  if offset:
+                      prior = file[:offset]
+                      hunk = list(re.finditer(rb"(?m)^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@[^\n]*", prior))
+                      line_number = prior.count(b"\n") + 1
+                      prefix = b"Continuation of " + filename + f" (file diff line {line_number})\n".encode()
+                      if hunk:
+                          last = hunk[-1]
+                          old_line, new_line = map(int, last.groups())
+                          for line in prior[last.end():].splitlines(keepends=True):
+                              if line.endswith(b"\n"):
+                                  old_line += line.startswith((b" ", b"-"))
+                                  new_line += line.startswith((b" ", b"+"))
+                          prefix += (
+                              b"Previous hunk: " + last.group() + b"\n"
+                              + f"Continuation starts at old line {old_line}, new line {new_line}.\n".encode()
+                          )
+                      # Even unusual paths or hunk headings must leave space
+                      # for the actual diff. All original bytes remain below.
+                      if len(prefix) > limit // 4:
+                          prefix = f"Continuation of file at byte {offset}\n".encode()
+                  length = take_part(file[offset:], limit - len(prefix))
+                  chunks.append(prefix + file[offset:offset + length])
+                  offset += length
+
+          # Keep related hunks together by packing complete files where possible.
+          for file in re.split(rb"(?m)(?=^diff --git )", diff):
+              if not file:
+                  continue
+              if len(file) > limit:
+                  flush()
+                  split_large_file(file)
+              else:
+                  if len(current) + len(file) > limit:
+                      flush()
+                  current.extend(file)
+          flush()
+
+          if not chunks:
+              chunks.append(b"")
+          for index, chunk in enumerate(chunks, 1):
+              request = (
+                  header + f"PR diff part {index} of {len(chunks)}\n".encode()
+                  + b"BEGIN PR DIFF\n" + chunk + b"\nEND PR DIFF\n"
+              )
+              assert len(request) <= 60000
+              Path(f"request-{index:05d}.txt").write_bytes(request)
+          print(f"Prepared {len(chunks)} review request(s) from {len(diff)} diff bytes.")
+          PYTHON
 
           gh api "repos/$REPO/pulls/$PR_NUMBER" > current.json
 
@@ -168,7 +249,9 @@ jobs:
       - name: Transfer PR context
         run: |
           set -euo pipefail
-          sbx --cloud cp request.txt "$SANDBOX:$REMOTE_DIR/request.txt"
+          for request in request-*.txt; do
+            sbx --cloud cp "$request" "$SANDBOX:$REMOTE_DIR/$request"
+          done
 
       - name: Run Antigravity
         run: |
@@ -183,27 +266,61 @@ jobs:
               exit 1
             fi
 
-            "$AGY" -p "$(cat request.txt)" \
-              --output-format json \
-              --print-timeout 10m \
-              > result.json 2> agent.log
+            for request in request-*.txt; do
+              part="${request%.txt}"
+              echo "Reviewing $part"
+              "$AGY" -p "$(cat "$request")" \
+                --output-format json \
+                --print-timeout 10m \
+                > "$part.json" 2> "$part.log"
+            done
           ' _ "$REMOTE_DIR"
 
       - name: Retrieve response
         run: |
           set -euo pipefail
-          sbx --cloud cp "$SANDBOX:$REMOTE_DIR/result.json" result.json
+          for request in request-*.txt; do
+            part="${request%.txt}"
+            sbx --cloud cp "$SANDBOX:$REMOTE_DIR/$part.json" "$part.json"
 
-          jq -er '
-            select(.status == "SUCCESS") |
-            .response |
-            select(type == "string" and length > 0)
-          ' result.json > response.md
+            jq -er '
+              select(.status == "SUCCESS") |
+              .response |
+              select(type == "string" and length > 0)
+            ' "$part.json" > "$part.md"
 
-          if [[ "$(wc -c < response.md)" -gt 30000 ]]; then
-            echo "Agent response too large."
-            exit 1
-          fi
+            if [[ "$(wc -c < "$part.md")" -gt 30000 ]]; then
+              echo "Agent response too large for $part."
+              exit 1
+            fi
+          done
+
+          # Combine complete responses into as few GitHub comments as possible.
+          # Publish multiple comments if the combined body approaches GitHub's
+          # size limit, preserving every reviewed part.
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+
+          responses = sorted(Path(".").glob("request-*.md"))
+          heading = f"## Antigravity — {os.environ['COMMAND']}\n\n".encode()
+          commit = Path("head.txt").read_text().strip()
+          footer = f"\n\nReviewed commit: `{commit}`\n".encode()
+          limit = 60000
+          body = heading
+          index = 1
+          for part, response in enumerate(responses, 1):
+              section = b""
+              if len(responses) > 1:
+                  section = f"### Diff part {part} of {len(responses)}\n\n".encode()
+              section += response.read_bytes() + b"\n\n"
+              if len(body) + len(section) + len(footer) > limit and body != heading:
+                  Path(f"comment-{index:05d}.md").write_bytes(body + footer)
+                  index += 1
+                  body = heading
+              body += section
+          Path(f"comment-{index:05d}.md").write_bytes(body + footer)
+          PYTHON
 
       - name: Publish to GitHub
         env:
@@ -211,33 +328,29 @@ jobs:
         run: |
           set -euo pipefail
 
-          gh api "repos/$REPO/pulls/$PR_NUMBER" > current.json
+          for comment in comment-*.md; do
+            gh api "repos/$REPO/pulls/$PR_NUMBER" > current.json
 
-          jq -e \
-            --arg head "$(cat head.txt)" \
-            --arg base "$(cat base.txt)" \
-            '.state == "open" and
-             .head.sha == $head and
-             .base.sha == $base' \
-            current.json > /dev/null
+            jq -e \
+              --arg head "$(cat head.txt)" \
+              --arg base "$(cat base.txt)" \
+              '.state == "open" and
+               .head.sha == $head and
+               .base.sha == $base' \
+              current.json > /dev/null
 
-          {
-            printf '## Antigravity — %s\n\n' "$COMMAND"
-            cat response.md
-            printf '\n\nReviewed commit: `%s`\n' "$(cat head.txt)"
-          } > comment.md
-
-          if [[ "$COMMAND" == "review" ]]; then
-            gh api --silent --method POST \
-              "repos/$REPO/pulls/$PR_NUMBER/reviews" \
-              -f commit_id="$(cat head.txt)" \
-              -f event=COMMENT \
-              -f body="$(cat comment.md)"
-          else
-            gh pr comment "$PR_NUMBER" \
-              --repo "$REPO" \
-              --body-file comment.md
-          fi
+            if [[ "$COMMAND" == "review" ]]; then
+              gh api --silent --method POST \
+                "repos/$REPO/pulls/$PR_NUMBER/reviews" \
+                -f commit_id="$(cat head.txt)" \
+                -f event=COMMENT \
+                -f body="$(cat "$comment")"
+            else
+              gh pr comment "$PR_NUMBER" \
+                --repo "$REPO" \
+                --body-file "$comment"
+            fi
+          done
 
       - name: Cleanup and stop sandbox
         if: always() && steps.resume.outcome == 'success'
