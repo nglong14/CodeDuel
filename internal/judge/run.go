@@ -63,13 +63,7 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 			queue,
 			store,
 			executor,
-			func(callCtx context.Context, channel string, payload []byte) error {
-				message, err := redisx.EncodeUserEvent(callCtx, payload)
-				if err != nil {
-					return err
-				}
-				return deps.Redis.Publish(callCtx, channel, message).Err()
-			},
+			redisx.PublishNotification(deps.Redis),
 			fmt.Sprintf("%s-%d", consumerPrefix, index+1),
 			deps.Config.Judge.AttemptLease,
 			limitsFromConfig(deps.Config.Judge),

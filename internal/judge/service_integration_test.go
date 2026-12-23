@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/redisx"
 	"github.com/redis/go-redis/v9"
@@ -39,7 +40,7 @@ func TestJudgeServiceIntegration(t *testing.T) {
 		}
 
 		var mu sync.Mutex
-		var published []resultEvent
+		var published []bus.Notification
 		executeCalls := 0
 		service, err := newJudgeService(
 			slog.New(slog.DiscardHandler),
@@ -49,13 +50,10 @@ func TestJudgeServiceIntegration(t *testing.T) {
 				executeCalls++
 				return ExecutionOutcome{Kind: OutcomePass, TestsPassed: 3}, nil
 			}),
-			func(_ context.Context, channel string, payload []byte) error {
+			func(_ context.Context, event bus.Notification) error {
 				mu.Lock()
 				defer mu.Unlock()
-				published = append(published, resultEvent{
-					RecipientID: userIDFromChannel(t, channel),
-					Payload:     bytes.Clone(payload),
-				})
+				published = append(published, event)
 				return nil
 			},
 			"integration-consumer",
@@ -74,17 +72,17 @@ func TestJudgeServiceIntegration(t *testing.T) {
 			t.Fatalf("execute calls = %d, published events = %d", executeCalls, len(published))
 		}
 		for index, event := range published {
-			data := decodeResultEvent(t, event.Payload)
-			if event.RecipientID != fixture.players[index] || data.Verdict != proto.VerdictPass ||
+			data := decodeResultEvent(t, notificationPayload(t, event))
+			if event.Recipients[0] != fixture.players[index] || data.Verdict != proto.VerdictPass ||
 				data.WinnerID != fixture.players[0].String() || data.TotalTests != 3 ||
 				data.RequestID != fixture.requestID.String() {
-				t.Fatalf("published event %d = recipient %s, data %#v", index, event.RecipientID, data)
+				t.Fatalf("published event %d = recipient %s, data %#v", index, event.Recipients[0], data)
 			}
 		}
 		assertCompletedJudgeState(t, pool, fixture.submissionID, fixture.matchID, "pass", fixture.players[0])
 		assertJudgeQueueEmpty(t, rdb)
 
-		firstPayloads := [][]byte{bytes.Clone(published[0].Payload), bytes.Clone(published[1].Payload)}
+		firstPayloads := [][]byte{bytes.Clone(notificationPayload(t, published[0])), bytes.Clone(notificationPayload(t, published[1]))}
 		if _, err := queue.Enqueue(ctx, fixture.submissionID); err != nil {
 			t.Fatalf("Enqueue completed duplicate: %v", err)
 		}
@@ -95,13 +93,13 @@ func TestJudgeServiceIntegration(t *testing.T) {
 		if executeCalls != 1 || len(published) != 4 {
 			t.Fatalf("after duplicate, execute calls = %d, published events = %d", executeCalls, len(published))
 		}
-		if !bytes.Equal(firstPayloads[0], published[2].Payload) || !bytes.Equal(firstPayloads[1], published[3].Payload) {
+		if !bytes.Equal(firstPayloads[0], notificationPayload(t, published[2])) || !bytes.Equal(firstPayloads[1], notificationPayload(t, published[3])) {
 			t.Fatal("completed duplicate did not reconstruct identical result payloads")
 		}
 		assertJudgeQueueEmpty(t, rdb)
 	})
 
-	t.Run("wrong answer persists and publishes only to submitter", func(t *testing.T) {
+	t.Run("wrong answer persists and publishes to both players", func(t *testing.T) {
 		judgeServiceFlushRedis(t, rdb)
 		fixture := judgeStoreIntegrationFixtureForTest(t, pool, "active")
 		queue := redisx.NewJudgeQueue(rdb)
@@ -112,7 +110,7 @@ func TestJudgeServiceIntegration(t *testing.T) {
 			t.Fatalf("Enqueue: %v", err)
 		}
 
-		var published []resultEvent
+		var published []bus.Notification
 		service, err := newJudgeService(
 			slog.New(slog.DiscardHandler),
 			queue,
@@ -120,8 +118,8 @@ func TestJudgeServiceIntegration(t *testing.T) {
 			executorFunc(func(context.Context, ExecutionRequest) (ExecutionOutcome, error) {
 				return ExecutionOutcome{Kind: OutcomeWrongAnswer, TestsPassed: 1}, nil
 			}),
-			func(_ context.Context, channel string, payload []byte) error {
-				published = append(published, resultEvent{RecipientID: userIDFromChannel(t, channel), Payload: bytes.Clone(payload)})
+			func(_ context.Context, event bus.Notification) error {
+				published = append(published, event)
 				return nil
 			},
 			"integration-consumer",
@@ -134,10 +132,10 @@ func TestJudgeServiceIntegration(t *testing.T) {
 		if err := service.processJob(ctx, readOneJudgeJob(t, queue, "integration-consumer")); err != nil {
 			t.Fatalf("processJob: %v", err)
 		}
-		if len(published) != 1 || published[0].RecipientID != fixture.players[0] {
+		if len(published) != 2 || published[0].Recipients[0] != fixture.players[0] || published[1].Recipients[0] != fixture.players[1] {
 			t.Fatalf("published events = %#v", published)
 		}
-		data := decodeResultEvent(t, published[0].Payload)
+		data := decodeResultEvent(t, notificationPayload(t, published[0]))
 		if data.Verdict != proto.VerdictFail || data.TestsPassed != 1 || data.WinnerID != "" || data.Outcome != "" ||
 			data.RequestID != fixture.requestID.String() {
 			t.Fatalf("wrong-answer result = %#v", data)
@@ -163,8 +161,8 @@ func TestJudgeServiceIntegration(t *testing.T) {
 		}
 		firstJob := readOneJudgeJob(t, queue, "duplicate-consumer-one")
 		secondJob := readOneJudgeJob(t, queue, "duplicate-consumer-two")
-		if firstJob.EntryID != firstEntryID || secondJob.EntryID != secondEntryID {
-			t.Fatalf("read entry IDs = %q/%q, want %q/%q", firstJob.EntryID, secondJob.EntryID, firstEntryID, secondEntryID)
+		if firstJob.DeliveryID != firstEntryID || secondJob.DeliveryID != secondEntryID {
+			t.Fatalf("read entry IDs = %q/%q, want %q/%q", firstJob.DeliveryID, secondJob.DeliveryID, firstEntryID, secondEntryID)
 		}
 
 		var executeCalls atomic.Int32
@@ -190,11 +188,15 @@ func TestJudgeServiceIntegration(t *testing.T) {
 		var publishMu sync.Mutex
 		var publishedChannels []string
 		var publishedPayloads [][]byte
-		publish := func(_ context.Context, channel string, payload []byte) error {
+		publish := func(_ context.Context, event bus.Notification) error {
 			publishMu.Lock()
 			defer publishMu.Unlock()
-			publishedChannels = append(publishedChannels, channel)
-			publishedPayloads = append(publishedPayloads, bytes.Clone(payload))
+			publishedChannels = append(publishedChannels, event.Recipients[0].String())
+			payload, err := event.ClientPayload()
+			if err != nil {
+				return err
+			}
+			publishedPayloads = append(publishedPayloads, payload)
 			return nil
 		}
 		newService := func(consumer string) *judgeService {
@@ -240,7 +242,7 @@ func TestJudgeServiceIntegration(t *testing.T) {
 		channels := append([]string(nil), publishedChannels...)
 		payloads := append([][]byte(nil), publishedPayloads...)
 		publishMu.Unlock()
-		if len(channels) != 1 || channels[0] != redisx.UserChannel(fixture.players[0]) || len(payloads) != 1 {
+		if len(channels) != 2 || channels[0] != fixture.players[0].String() || channels[1] != fixture.players[1].String() || len(payloads) != 2 {
 			t.Fatalf("published channels/payloads = %v/%d", channels, len(payloads))
 		}
 		data := decodeResultEvent(t, payloads[0])
@@ -289,7 +291,7 @@ func TestJudgeServiceIntegration(t *testing.T) {
 				executeCalls++
 				return ExecutionOutcome{Kind: OutcomeWrongAnswer, TestsPassed: 2}, nil
 			}),
-			func(context.Context, string, []byte) error {
+			func(context.Context, bus.Notification) error {
 				publishCalls++
 				return publishErr
 			},
@@ -301,14 +303,14 @@ func TestJudgeServiceIntegration(t *testing.T) {
 			t.Fatalf("newJudgeService: %v", err)
 		}
 		job := readOneJudgeJob(t, queue, "publication-failure-consumer")
-		if job.EntryID != entryID {
-			t.Fatalf("read entry ID = %q, want %q", job.EntryID, entryID)
+		if job.DeliveryID != entryID {
+			t.Fatalf("read entry ID = %q, want %q", job.DeliveryID, entryID)
 		}
 		if err := service.processJob(ctx, job); !errors.Is(err, publishErr) {
 			t.Fatalf("processJob error = %v, want publication failure", err)
 		}
-		if executeCalls != 1 || publishCalls != 1 {
-			t.Fatalf("execute/publish calls = %d/%d, want 1/1", executeCalls, publishCalls)
+		if executeCalls != 1 || publishCalls != 2 {
+			t.Fatalf("execute/publish calls = %d/%d, want 1/2", executeCalls, publishCalls)
 		}
 
 		pending, err := rdb.XPending(ctx, redisx.JudgeJobsKey, redisx.JudgeConsumerGroup).Result()
@@ -384,7 +386,7 @@ func judgeServiceFlushRedis(t *testing.T, rdb *redis.Client) {
 	}
 }
 
-func readOneJudgeJob(t *testing.T, queue *redisx.JudgeQueue, consumer string) redisx.JudgeJob {
+func readOneJudgeJob(t *testing.T, queue *redisx.JudgeQueue, consumer string) bus.JudgeJob {
 	t.Helper()
 	jobs, err := queue.Read(context.Background(), consumer, 1, time.Second)
 	if err != nil {
@@ -435,17 +437,4 @@ func assertJudgeQueueEmpty(t *testing.T, rdb *redis.Client) {
 	if pending.Count != 0 || rdb.XLen(context.Background(), redisx.JudgeJobsKey).Val() != 0 {
 		t.Fatalf("pending = %d, stream length = %d", pending.Count, rdb.XLen(context.Background(), redisx.JudgeJobsKey).Val())
 	}
-}
-
-func userIDFromChannel(t *testing.T, channel string) uuid.UUID {
-	t.Helper()
-	const prefix = "codeduel:user:"
-	if len(channel) <= len(prefix) || channel[:len(prefix)] != prefix {
-		t.Fatalf("unexpected user channel %q", channel)
-	}
-	id, err := uuid.Parse(channel[len(prefix):])
-	if err != nil {
-		t.Fatalf("parse user channel %q: %v", channel, err)
-	}
-	return id
 }

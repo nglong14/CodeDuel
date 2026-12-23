@@ -11,6 +11,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/nglong14/CodeDuel/internal/proto"
 )
 
 type claimKind uint8
@@ -189,7 +191,9 @@ func (s *postgresStore) Claim(
 		if failureKind != nil {
 			completed.FailureKind = *failureKind
 		}
-		if winnerID.Valid {
+		// Only passing submissions originally published a winner. A later
+		// match outcome must not change the result event when it is retried.
+		if *verdict == proto.VerdictPass && winnerID.Valid {
 			completed.WinnerID = winnerID.UUID
 		}
 		if err := tx.Commit(ctx); err != nil {

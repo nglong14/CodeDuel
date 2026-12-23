@@ -134,6 +134,11 @@ func TestPostgresStoreIntegration(t *testing.T) {
 				status, verdict, failureKind, attempts, testsPassed, attemptToken, leaseUntil, finishedAt)
 		}
 
+		// Delivery may be retried after the opponent wins the match. The
+		// originally completed submission's event must remain identical.
+		if _, err := pool.Exec(ctx, "UPDATE matches SET status = 'finished', winner_id = $1 WHERE id = $2", fixture.players[1], fixture.matchID); err != nil {
+			t.Fatalf("finish match before retry: %v", err)
+		}
 		reconstructed, err := store.Claim(ctx, fixture.submissionID, uuid.New(), time.Minute)
 		if err != nil {
 			t.Fatalf("Claim completed submission: %v", err)

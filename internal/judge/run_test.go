@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/config"
-	"github.com/nglong14/CodeDuel/internal/redisx"
 )
 
 func TestNewExecutorForConfigDispatchesOnExecutorFlag(t *testing.T) {
@@ -82,9 +82,9 @@ func (e *closeTrackingExecutor) Close() error {
 }
 
 func TestRunJudgeWorkersBoundsConcurrency(t *testing.T) {
-	jobs := make([]redisx.JudgeJob, 4)
+	jobs := make([]bus.JudgeJob, 4)
 	for index := range jobs {
-		jobs[index] = redisx.JudgeJob{EntryID: uuid.NewString(), SubmissionID: uuid.New()}
+		jobs[index] = bus.JudgeJob{DeliveryID: uuid.NewString(), SubmissionID: uuid.New()}
 	}
 	queue := newMultiJobQueue(jobs)
 	store := concurrentTestStore{}
@@ -110,7 +110,7 @@ func TestRunJudgeWorkersBoundsConcurrency(t *testing.T) {
 	})
 	workers := make([]*judgeService, 2)
 	for index := range workers {
-		workers[index] = newTestJudgeService(queue, store, executor, func(context.Context, string, []byte) error { return nil })
+		workers[index] = newTestJudgeService(queue, store, executor, func(context.Context, bus.Notification) error { return nil })
 		workers[index].consumer = "bounded-consumer-" + uuid.NewString()
 	}
 
@@ -136,7 +136,7 @@ func TestRunJudgeWorkersBoundsConcurrency(t *testing.T) {
 
 func TestRunJudgeWorkersDrainsInFlightJob(t *testing.T) {
 	claimed := testClaimedSubmission()
-	queue := &singleJobQueue{job: redisx.JudgeJob{EntryID: "1-0", SubmissionID: claimed.SubmissionID}}
+	queue := &singleJobQueue{job: bus.JudgeJob{DeliveryID: "1-0", SubmissionID: claimed.SubmissionID}}
 	store := &fakeSubmissionStore{
 		claim: claimResult{Kind: claimAcquired, Claimed: claimed},
 		completion: completionResult{
@@ -164,7 +164,7 @@ func TestRunJudgeWorkersDrainsInFlightJob(t *testing.T) {
 		case <-ctx.Done():
 			return ExecutionOutcome{}, ctx.Err()
 		}
-	}), func(context.Context, string, []byte) error { return nil })
+	}), func(context.Context, bus.Notification) error { return nil })
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -194,7 +194,7 @@ func TestRunJudgeWorkersDrainsInFlightJob(t *testing.T) {
 
 func TestRunJudgeWorkersForceCancelsAfterGrace(t *testing.T) {
 	claimed := testClaimedSubmission()
-	queue := &singleJobQueue{job: redisx.JudgeJob{EntryID: "1-0", SubmissionID: claimed.SubmissionID}}
+	queue := &singleJobQueue{job: bus.JudgeJob{DeliveryID: "1-0", SubmissionID: claimed.SubmissionID}}
 	store := &fakeSubmissionStore{claim: claimResult{Kind: claimAcquired, Claimed: claimed}}
 	started := make(chan struct{})
 	forced := make(chan struct{})
@@ -204,7 +204,7 @@ func TestRunJudgeWorkersForceCancelsAfterGrace(t *testing.T) {
 		<-ctx.Done()
 		close(forced)
 		return ExecutionOutcome{}, ctx.Err()
-	}), func(context.Context, string, []byte) error {
+	}), func(context.Context, bus.Notification) error {
 		publishCalled.Store(true)
 		return errors.New("unexpected publish")
 	})
@@ -228,30 +228,30 @@ func TestRunJudgeWorkersForceCancelsAfterGrace(t *testing.T) {
 
 type singleJobQueue struct {
 	mu         sync.Mutex
-	job        redisx.JudgeJob
+	job        bus.JudgeJob
 	delivered  bool
 	operations []string
 }
 
 type multiJobQueue struct {
 	mu         sync.Mutex
-	jobs       []redisx.JudgeJob
+	jobs       []bus.JudgeJob
 	deleted    int
 	total      int
 	allDeleted chan struct{}
 }
 
-func newMultiJobQueue(jobs []redisx.JudgeJob) *multiJobQueue {
-	return &multiJobQueue{jobs: append([]redisx.JudgeJob(nil), jobs...), total: len(jobs), allDeleted: make(chan struct{})}
+func newMultiJobQueue(jobs []bus.JudgeJob) *multiJobQueue {
+	return &multiJobQueue{jobs: append([]bus.JudgeJob(nil), jobs...), total: len(jobs), allDeleted: make(chan struct{})}
 }
 
-func (q *multiJobQueue) Read(ctx context.Context, _ string, _ int64, _ time.Duration) ([]redisx.JudgeJob, error) {
+func (q *multiJobQueue) Read(ctx context.Context, _ string, _ int64, _ time.Duration) ([]bus.JudgeJob, error) {
 	q.mu.Lock()
 	if len(q.jobs) > 0 {
 		job := q.jobs[0]
 		q.jobs = q.jobs[1:]
 		q.mu.Unlock()
-		return []redisx.JudgeJob{job}, nil
+		return []bus.JudgeJob{job}, nil
 	}
 	q.mu.Unlock()
 	<-ctx.Done()
@@ -294,13 +294,13 @@ func (concurrentTestStore) Complete(
 	return completionResult{Kind: completionApplied, Completed: completed}, nil
 }
 
-func (q *singleJobQueue) Read(ctx context.Context, _ string, _ int64, _ time.Duration) ([]redisx.JudgeJob, error) {
+func (q *singleJobQueue) Read(ctx context.Context, _ string, _ int64, _ time.Duration) ([]bus.JudgeJob, error) {
 	q.mu.Lock()
 	if !q.delivered {
 		q.delivered = true
 		job := q.job
 		q.mu.Unlock()
-		return []redisx.JudgeJob{job}, nil
+		return []bus.JudgeJob{job}, nil
 	}
 	q.mu.Unlock()
 	<-ctx.Done()

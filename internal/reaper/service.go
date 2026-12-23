@@ -7,12 +7,12 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/config"
-	"github.com/nglong14/CodeDuel/internal/redisx"
-	"github.com/nglong14/CodeDuel/internal/submission"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -22,14 +22,21 @@ const (
 	unlockTimeout     = 2 * time.Second
 )
 
-type publisher func(context.Context, string, []byte) error
+type recoveryQueue interface {
+	RecoverIdle(context.Context, string, time.Duration, int64) ([]bus.JudgeJob, error)
+	Finalize(context.Context, string) error
+}
+
+type submissionDispatcher interface {
+	Dispatch(context.Context, uuid.UUID) error
+}
 
 type service struct {
 	logger     *slog.Logger
 	pool       *pgxpool.Pool
-	queue      *redisx.JudgeQueue
-	dispatcher *submission.Dispatcher
-	publish    publisher
+	queue      recoveryQueue
+	dispatcher submissionDispatcher
+	publish    bus.PublishNotification
 	consumer   string
 	cfg        config.ReaperConfig
 }
@@ -37,9 +44,9 @@ type service struct {
 func newService(
 	logger *slog.Logger,
 	pool *pgxpool.Pool,
-	queue *redisx.JudgeQueue,
-	dispatcher *submission.Dispatcher,
-	publish publisher,
+	queue recoveryQueue,
+	dispatcher submissionDispatcher,
+	publish bus.PublishNotification,
 	consumer string,
 	cfg config.ReaperConfig,
 ) (*service, error) {

@@ -30,9 +30,7 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 		deps.Postgres,
 		queue,
 		dispatcher,
-		func(callCtx context.Context, channel string, payload []byte) error {
-			return deps.Redis.Publish(callCtx, channel, payload).Err()
-		},
+		redisx.PublishNotification(deps.Redis),
 		reaperConsumerName(),
 		deps.Config.Reaper,
 	)

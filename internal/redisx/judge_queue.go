@@ -14,6 +14,8 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
+	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -36,13 +38,6 @@ return 1
 )
 
 var finalizeJudgeJobScript = redis.NewScript(finalizeJudgeJobSource)
-
-type JudgeJob struct {
-	EntryID      string
-	SubmissionID uuid.UUID
-	DecodeErr    error
-	Trace        propagation.MapCarrier
-}
 
 // JudgeQueue owns the versioned Redis Stream contract for Judge jobs.
 type JudgeQueue struct {
@@ -76,13 +71,18 @@ func (q *JudgeQueue) Enqueue(ctx context.Context, submissionID uuid.UUID) (strin
 		trace.WithSpanKind(trace.SpanKindProducer),
 		trace.WithAttributes(attribute.String("submission.id", submissionID.String())))
 	defer span.End()
+	data := proto.SubmissionCreatedV1Data{SubmissionID: submissionID.String()}
+	event, err := proto.EncodeSubmissionCreatedV1(ctx, data)
+	if err != nil {
+		return "", err
+	}
 	fields := map[string]any{
 		"schema_version": judgeJobSchemaVersion,
-		"submission_id":  submissionID.String(),
+		"submission_id":  data.SubmissionID,
 	}
-	if carrier := telemetry.Inject(ctx); len(carrier) != 0 {
-		fields["schema_version"] = tracedJudgeJobVersion
-		for key, value := range carrier {
+	for _, key := range []string{proto.HeaderTraceparent, proto.HeaderTracestate} {
+		if value, ok := event.Metadata[key]; ok {
+			fields["schema_version"] = tracedJudgeJobVersion
 			fields[key] = value
 		}
 	}
@@ -96,7 +96,7 @@ func (q *JudgeQueue) Enqueue(ctx context.Context, submissionID uuid.UUID) (strin
 
 // Read receives only new jobs. Entries with DecodeErr retain their IDs so callers can
 // decide whether malformed work should be acknowledged.
-func (q *JudgeQueue) Read(ctx context.Context, consumer string, count int64, block time.Duration) ([]JudgeJob, error) {
+func (q *JudgeQueue) Read(ctx context.Context, consumer string, count int64, block time.Duration) ([]bus.JudgeJob, error) {
 	if q == nil || q.client == nil {
 		return nil, errors.New("read judge jobs: missing Redis client")
 	}
@@ -126,7 +126,7 @@ func (q *JudgeQueue) Read(ctx context.Context, consumer string, count int64, blo
 		return nil, err
 	}
 
-	jobs := make([]JudgeJob, 0)
+	jobs := make([]bus.JudgeJob, 0)
 	for _, stream := range streams {
 		if stream.Stream != JudgeJobsKey {
 			return nil, fmt.Errorf("read judge jobs: unexpected stream %q", stream.Stream)
@@ -139,6 +139,12 @@ func (q *JudgeQueue) Read(ctx context.Context, consumer string, count int64, blo
 	return jobs, nil
 }
 
+// RecoverIdle claims a batch of abandoned deliveries for recovery.
+func (q *JudgeQueue) RecoverIdle(ctx context.Context, consumer string, minIdle time.Duration, count int64) ([]bus.JudgeJob, error) {
+	jobs, _, err := q.ReclaimIdle(ctx, consumer, minIdle, "0-0", count)
+	return jobs, err
+}
+
 // ReclaimIdle claims abandoned PEL entries whose idle time meets minIdle.
 // start should be "0-0" for the first page; next is the cursor for the next page.
 func (q *JudgeQueue) ReclaimIdle(
@@ -147,7 +153,7 @@ func (q *JudgeQueue) ReclaimIdle(
 	minIdle time.Duration,
 	start string,
 	count int64,
-) ([]JudgeJob, string, error) {
+) ([]bus.JudgeJob, string, error) {
 	if q == nil || q.client == nil {
 		return nil, "", errors.New("reclaim idle judge jobs: missing Redis client")
 	}
@@ -174,7 +180,7 @@ func (q *JudgeQueue) ReclaimIdle(
 	if next == "" {
 		next = "0-0"
 	}
-	jobs := make([]JudgeJob, 0, len(messages))
+	jobs := make([]bus.JudgeJob, 0, len(messages))
 	for _, message := range messages {
 		jobs = append(jobs, decodeJudgeJob(message))
 	}
@@ -205,8 +211,8 @@ func (q *JudgeQueue) Finalize(ctx context.Context, entryID string) error {
 	return nil
 }
 
-func decodeJudgeJob(message redis.XMessage) JudgeJob {
-	job := JudgeJob{EntryID: message.ID}
+func decodeJudgeJob(message redis.XMessage) bus.JudgeJob {
+	job := bus.JudgeJob{DeliveryID: message.ID}
 	version, ok := judgeJobField(message.Values, "schema_version")
 	if !ok || (version != judgeJobSchemaVersion && version != tracedJudgeJobVersion) {
 		job.DecodeErr = errors.New("invalid judge job schema version")
@@ -217,8 +223,8 @@ func decodeJudgeJob(message redis.XMessage) JudgeJob {
 		job.DecodeErr = errors.New("invalid judge job submission ID")
 		return job
 	}
-	submissionID, err := uuid.Parse(submissionRaw)
-	if err != nil || submissionID == uuid.Nil {
+	data := proto.SubmissionCreatedV1Data{SubmissionID: submissionRaw}
+	if err := data.Validate(); err != nil {
 		job.DecodeErr = errors.New("invalid judge job submission ID")
 		return job
 	}
@@ -234,7 +240,7 @@ func decodeJudgeJob(message redis.XMessage) JudgeJob {
 		job.DecodeErr = errors.New("unexpected judge job field")
 		return job
 	}
-	job.SubmissionID = submissionID
+	job.SubmissionID, _ = uuid.Parse(data.SubmissionID)
 	if version == tracedJudgeJobVersion {
 		parent, _ := judgeJobField(message.Values, "traceparent")
 		state, _ := judgeJobField(message.Values, "tracestate")

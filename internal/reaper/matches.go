@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -58,7 +59,7 @@ func (s *service) finalizeMatches(ctx context.Context, conn *pgxpool.Conn) error
 	}
 	rows.Close()
 
-	var events []publishedEvent
+	var events []bus.Notification
 	finalized := 0
 	for _, matchID := range ids {
 		matchEvents, err := s.finalizeMatch(ctx, tx, matchID)
@@ -81,7 +82,7 @@ func (s *service) finalizeMatches(ctx context.Context, conn *pgxpool.Conn) error
 	return s.publishEvents(ctx, events)
 }
 
-func (s *service) finalizeMatch(ctx context.Context, tx pgx.Tx, matchID uuid.UUID) ([]publishedEvent, error) {
+func (s *service) finalizeMatch(ctx context.Context, tx pgx.Tx, matchID uuid.UUID) ([]bus.Notification, error) {
 	var open int
 	if err := tx.QueryRow(ctx, `
 		SELECT COUNT(*)

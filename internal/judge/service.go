@@ -13,7 +13,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	"go.opentelemetry.io/otel/trace"
 
-	"github.com/nglong14/CodeDuel/internal/redisx"
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -25,7 +25,7 @@ const (
 var errCompletionOwnershipLost = errors.New("submission completion ownership lost")
 
 type judgeQueue interface {
-	Read(context.Context, string, int64, time.Duration) ([]redisx.JudgeJob, error)
+	Read(context.Context, string, int64, time.Duration) ([]bus.JudgeJob, error)
 	Finalize(context.Context, string) error
 }
 
@@ -34,7 +34,7 @@ type judgeService struct {
 	queue         judgeQueue
 	store         submissionStore
 	executor      Executor
-	publish       func(context.Context, string, []byte) error
+	publish       bus.PublishNotification
 	consumer      string
 	lease         time.Duration
 	limits        Limits
@@ -46,7 +46,7 @@ func newJudgeService(
 	queue judgeQueue,
 	store submissionStore,
 	executor Executor,
-	publish func(context.Context, string, []byte) error,
+	publish bus.PublishNotification,
 	consumer string,
 	lease time.Duration,
 	limits Limits,
@@ -90,7 +90,7 @@ func (s *judgeService) run(readCtx, workCtx context.Context) error {
 			if err := s.processJob(workCtx, job); err != nil {
 				s.logger.Error("process judge job failed",
 					"consumer", s.consumer,
-					"entry_id", job.EntryID,
+					"entry_id", job.DeliveryID,
 					"submission_id", job.SubmissionID,
 					"err", err,
 				)
@@ -99,13 +99,13 @@ func (s *judgeService) run(readCtx, workCtx context.Context) error {
 	}
 }
 
-func (s *judgeService) processJob(ctx context.Context, job redisx.JudgeJob) (resultErr error) {
-	if job.EntryID == "" {
+func (s *judgeService) processJob(ctx context.Context, job bus.JudgeJob) (resultErr error) {
+	if job.DeliveryID == "" {
 		return errors.New("process judge job: missing entry ID")
 	}
 	if job.DecodeErr != nil {
-		s.logger.Warn("discard malformed judge job", "entry_id", job.EntryID, "err", job.DecodeErr)
-		return s.finalizeJob(ctx, job.EntryID)
+		s.logger.Warn("discard malformed judge job", "entry_id", job.DeliveryID, "err", job.DecodeErr)
+		return s.finalizeJob(ctx, job.DeliveryID)
 	}
 
 	ctx, span := telemetry.Tracer.Start(telemetry.Extract(ctx, job.Trace), "judge.process",
@@ -125,20 +125,20 @@ func (s *judgeService) processJob(ctx context.Context, job redisx.JudgeJob) (res
 	}
 	switch claim.Kind {
 	case claimMissing:
-		s.logger.Warn("discard judge job for missing submission", "entry_id", job.EntryID, "submission_id", job.SubmissionID)
-		return s.finalizeJob(ctx, job.EntryID)
+		s.logger.Warn("discard judge job for missing submission", "entry_id", job.DeliveryID, "submission_id", job.SubmissionID)
+		return s.finalizeJob(ctx, job.DeliveryID)
 	case claimRunning:
 		s.logger.Info("discard duplicate judge job owned by live attempt",
-			"entry_id", job.EntryID,
+			"entry_id", job.DeliveryID,
 			"submission_id", job.SubmissionID,
 			"lease_until", claim.LeaseUntil,
 		)
-		return s.finalizeJob(ctx, job.EntryID)
+		return s.finalizeJob(ctx, job.DeliveryID)
 	case claimExpired:
-		s.logger.Warn("leave expired judge attempt for reaper", "entry_id", job.EntryID, "submission_id", job.SubmissionID)
+		s.logger.Warn("leave expired judge attempt for reaper", "entry_id", job.DeliveryID, "submission_id", job.SubmissionID)
 		return nil
 	case claimCompleted:
-		return s.publishAndFinalize(ctx, job.EntryID, claim.Completed)
+		return s.publishAndFinalize(ctx, job.DeliveryID, claim.Completed)
 	case claimAcquired:
 	default:
 		return fmt.Errorf("claim submission %s: unknown disposition %d", job.SubmissionID, claim.Kind)
@@ -181,19 +181,21 @@ func (s *judgeService) processJob(ctx context.Context, job redisx.JudgeJob) (res
 		"tests_passed", completion.Completed.TestsPassed,
 		"winner_id", completion.Completed.WinnerID,
 	)
-	return s.publishAndFinalize(ctx, job.EntryID, completion.Completed)
+	return s.publishAndFinalize(ctx, job.DeliveryID, completion.Completed)
 }
 
 func (s *judgeService) publishAndFinalize(ctx context.Context, entryID string, completed completedSubmission) error {
-	events, err := buildResultEvents(completed)
+	publishCtx, span := telemetry.Tracer.Start(ctx, "judge.result.publish", trace.WithSpanKind(trace.SpanKindProducer))
+	events, err := buildResultEvents(publishCtx, completed)
 	if err != nil {
+		span.SetStatus(codes.Error, "result encoding failed")
+		span.End()
 		return err
 	}
-	publishCtx, span := telemetry.Tracer.Start(ctx, "judge.result.publish", trace.WithSpanKind(trace.SpanKindProducer))
 	var publishErrors []error
 	for _, event := range events {
-		if err := s.publish(publishCtx, redisx.UserChannel(event.RecipientID), event.Payload); err != nil {
-			publishErrors = append(publishErrors, fmt.Errorf("publish result to %s: %w", event.RecipientID, err))
+		if err := s.publish(publishCtx, event); err != nil {
+			publishErrors = append(publishErrors, fmt.Errorf("publish result to %s: %w", event.Recipients, err))
 		}
 	}
 	if len(publishErrors) > 0 {

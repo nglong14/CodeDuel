@@ -64,9 +64,7 @@ func TestConcurrentMatchServicesIntegration(t *testing.T) {
 			func(callCtx context.Context, players [2]redisx.QueueMember) (CreatedMatch, error) {
 				return createMatch(callCtx, pool, time.Minute, players)
 			},
-			func(callCtx context.Context, route string, payload []byte) error {
-				return rdb.Publish(callCtx, route, payload).Err()
-			},
+			redisx.PublishNotification(rdb),
 		)
 		if err != nil {
 			t.Fatalf("newService: %v", err)

@@ -1,10 +1,12 @@
 package judge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/proto"
 )
 
@@ -12,11 +14,6 @@ const (
 	resultKindSubmission = "submission-result"
 	resultKindWinner     = "winner-result"
 )
-
-type resultEvent struct {
-	RecipientID uuid.UUID
-	Payload     []byte
-}
 
 func terminalResultFromOutcome(outcome ExecutionOutcome, totalTests int) (terminalResult, error) {
 	result := terminalResult{TestsPassed: outcome.TestsPassed}
@@ -46,7 +43,7 @@ func terminalResultFromOutcome(outcome ExecutionOutcome, totalTests int) (termin
 	return result, nil
 }
 
-func buildResultEvents(completed completedSubmission) ([]resultEvent, error) {
+func buildResultEvents(ctx context.Context, completed completedSubmission) ([]bus.Notification, error) {
 	if completed.SubmissionID == uuid.Nil || completed.MatchID == uuid.Nil || completed.PlayerID == uuid.Nil ||
 		completed.TotalTests <= 0 || completed.TestsPassed < 0 || completed.TestsPassed > completed.TotalTests {
 		return nil, errors.New("build result events: invalid completed submission")
@@ -59,6 +56,9 @@ func buildResultEvents(completed completedSubmission) ([]resultEvent, error) {
 
 	recipients := completed.Players[:]
 	kind := resultKindSubmission
+	if completed.Verdict == proto.VerdictFailed {
+		kind = proto.InfrastructureFailedEventKind
+	}
 	if completed.WinnerID != uuid.Nil {
 		if completed.WinnerID != completed.Players[0] && completed.WinnerID != completed.Players[1] {
 			return nil, errors.New("build result events: winner is not a match player")
@@ -66,7 +66,7 @@ func buildResultEvents(completed completedSubmission) ([]resultEvent, error) {
 		kind = resultKindWinner
 	}
 
-	events := make([]resultEvent, 0, len(recipients))
+	events := make([]bus.Notification, 0, len(recipients))
 	for _, recipientID := range recipients {
 		data := proto.ResultData{
 			EventID:      stableResultEventID(kind, completed.SubmissionID, recipientID).String(),
@@ -89,11 +89,11 @@ func buildResultEvents(completed completedSubmission) ([]resultEvent, error) {
 				data.Outcome = proto.OutcomeLoss
 			}
 		}
-		payload, err := proto.Encode(proto.TypeResult, data)
+		event, err := proto.EncodeJudgeCompletedV1(ctx, proto.JudgeCompletedV1Data{ResultData: data, RecipientID: recipientID.String()})
 		if err != nil {
 			return nil, fmt.Errorf("build result event for %s: %w", recipientID, err)
 		}
-		events = append(events, resultEvent{RecipientID: recipientID, Payload: payload})
+		events = append(events, bus.Notification{Recipients: []uuid.UUID{recipientID}, Event: event})
 	}
 	return events, nil
 }

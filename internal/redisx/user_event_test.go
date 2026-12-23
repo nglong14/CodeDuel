@@ -6,6 +6,8 @@ import (
 
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/trace"
+
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 func TestUserEventPropagation(t *testing.T) {
@@ -17,7 +19,9 @@ func TestUserEventPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gotCtx, gotPayload, wrapped, err := DecodeUserEvent(t.Context(), raw)
+	delivery := decodeUserDelivery(raw)
+	gotCtx := telemetry.Extract(t.Context(), delivery.Trace)
+	gotPayload, wrapped, err := delivery.Payload, delivery.Traced, delivery.DecodeErr
 	if err != nil || !wrapped || !bytes.Equal(gotPayload, payload) {
 		t.Fatalf("decoded user event = %q, wrapped %t, error %v", gotPayload, wrapped, err)
 	}
@@ -41,7 +45,9 @@ func TestUserEventWithMissingOrInvalidTrace(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := t.Context()
-			gotCtx, payload, wrapped, err := DecodeUserEvent(ctx, []byte(tt.raw))
+			delivery := decodeUserDelivery([]byte(tt.raw))
+			gotCtx := telemetry.Extract(ctx, delivery.Trace)
+			payload, wrapped, err := delivery.Payload, delivery.Traced, delivery.DecodeErr
 			if err != nil || wrapped != tt.wrapped || string(payload) != "{}" || trace.SpanContextFromContext(gotCtx).IsValid() {
 				t.Fatalf("decoded payload = %q, wrapped %t, context %v, error %v", payload, wrapped, gotCtx, err)
 			}

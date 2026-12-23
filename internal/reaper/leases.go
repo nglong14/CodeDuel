@@ -7,6 +7,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -109,14 +110,14 @@ func (s *service) reclaimLeases(ctx context.Context, conn *pgxpool.Conn) error {
 	}
 
 	reset, poisoned := 0, 0
-	var events []publishedEvent
+	var events []bus.Notification
 	for _, action := range actions {
 		switch action.Kind {
 		case "reset":
 			reset++
 		case "poisoned":
 			poisoned++
-			event, err := buildFailedResultEvents(action.SubmissionID, action.RequestID, action.MatchID, action.PlayerID, [2]uuid.UUID{action.PlayerID, action.OpponentID}, action.TotalTests)
+			event, err := buildFailedResultEvents(ctx, action.SubmissionID, action.RequestID, action.MatchID, action.PlayerID, [2]uuid.UUID{action.PlayerID, action.OpponentID}, action.TotalTests)
 			if err != nil {
 				return err
 			}

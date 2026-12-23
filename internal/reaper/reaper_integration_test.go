@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/config"
 	"github.com/nglong14/CodeDuel/internal/infrastructure"
 	"github.com/nglong14/CodeDuel/internal/proto"
@@ -173,7 +174,7 @@ func TestReaperStreamSweepIntegration(t *testing.T) {
 		if err != nil || len(replacement) != 1 || replacement[0].SubmissionID != fixture.submissionID {
 			t.Fatalf("replacement = %#v, %v", replacement, err)
 		}
-		if replacement[0].EntryID == jobs[0].EntryID {
+		if replacement[0].DeliveryID == jobs[0].DeliveryID {
 			t.Fatal("replacement reused the abandoned entry ID")
 		}
 	})
@@ -374,12 +375,18 @@ type recordingPublisher struct {
 	events []recordedPublish
 }
 
-func (p *recordingPublisher) publish(_ context.Context, channel string, payload []byte) error {
+func (p *recordingPublisher) publish(_ context.Context, event bus.Notification) error {
+	payload, err := event.ClientPayload()
+	if err != nil {
+		return err
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	copied := make([]byte, len(payload))
 	copy(copied, payload)
-	p.events = append(p.events, recordedPublish{channel: channel, payload: copied})
+	for _, recipient := range event.Recipients {
+		p.events = append(p.events, recordedPublish{channel: redisx.UserChannel(recipient), payload: copied})
+	}
 	return nil
 }
 

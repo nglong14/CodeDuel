@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/proto"
 )
 
@@ -47,7 +48,7 @@ func TestStableResultEventID(t *testing.T) {
 
 func TestBuildResultEventsWithoutWinner(t *testing.T) {
 	completed := testCompletedSubmission()
-	events, err := buildResultEvents(completed)
+	events, err := buildResultEvents(t.Context(), completed)
 	if err != nil {
 		t.Fatalf("buildResultEvents: %v", err)
 	}
@@ -55,11 +56,11 @@ func TestBuildResultEventsWithoutWinner(t *testing.T) {
 		t.Fatalf("event count = %d, want 2", len(events))
 	}
 	for index, event := range events {
-		if event.RecipientID != completed.Players[index] {
-			t.Fatalf("recipient %d = %s, want %s", index, event.RecipientID, completed.Players[index])
+		if event.Recipients[0] != completed.Players[index] {
+			t.Fatalf("recipient %d = %s, want %s", index, event.Recipients[0], completed.Players[index])
 		}
-		data := decodeResultEvent(t, event.Payload)
-		if data.EventID != stableResultEventID(resultKindSubmission, completed.SubmissionID, event.RecipientID).String() ||
+		data := decodeResultEvent(t, notificationPayload(t, event))
+		if data.EventID != stableResultEventID(resultKindSubmission, completed.SubmissionID, event.Recipients[0]).String() ||
 			data.RequestID != completed.RequestID.String() || data.SubmissionID != completed.SubmissionID.String() ||
 			data.MatchID != completed.MatchID.String() || data.PlayerID != completed.PlayerID.String() ||
 			data.Verdict != proto.VerdictFail || data.TestsPassed != 2 || data.TotalTests != 3 ||
@@ -76,7 +77,7 @@ func TestBuildResultEventsWithWinner(t *testing.T) {
 	completed.FailureKind = ""
 	completed.WinnerID = completed.Players[0]
 
-	events, err := buildResultEvents(completed)
+	events, err := buildResultEvents(t.Context(), completed)
 	if err != nil {
 		t.Fatalf("buildResultEvents: %v", err)
 	}
@@ -89,10 +90,10 @@ func TestBuildResultEventsWithWinner(t *testing.T) {
 	}
 	wantOutcomes := []string{proto.OutcomeWin, proto.OutcomeLoss}
 	for index, event := range events {
-		if event.RecipientID != completed.Players[index] {
-			t.Fatalf("recipient %d = %s, want %s", index, event.RecipientID, completed.Players[index])
+		if event.Recipients[0] != completed.Players[index] {
+			t.Fatalf("recipient %d = %s, want %s", index, event.Recipients[0], completed.Players[index])
 		}
-		data := decodeResultEvent(t, event.Payload)
+		data := decodeResultEvent(t, notificationPayload(t, event))
 		if data.EventID != wantIDs[index] || data.WinnerID != completed.WinnerID.String() || data.Outcome != wantOutcomes[index] {
 			t.Fatalf("result data %d = %#v", index, data)
 		}
@@ -134,5 +135,38 @@ func testCompletedSubmission() completedSubmission {
 		FailureKind:  "wrong_answer",
 		TestsPassed:  2,
 		TotalTests:   3,
+	}
+}
+
+func notificationPayload(t *testing.T, event bus.Notification) []byte {
+	t.Helper()
+	payload, err := event.ClientPayload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func TestBuildRecoveredInfrastructureFailureUsesReaperEventID(t *testing.T) {
+	completed := testCompletedSubmission()
+	completed.Verdict = proto.VerdictFailed
+	completed.FailureKind = "infrastructure_error"
+	completed.TestsPassed = 0
+	events, err := buildResultEvents(t.Context(), completed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("event count = %d, want 2", len(events))
+	}
+	for _, event := range events {
+		data, err := proto.DecodeJudgeCompletedV1(event.Event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantID := proto.StableEventID(proto.InfrastructureFailedEventKind, completed.SubmissionID, event.Recipients[0]).String()
+		if data.EventID != wantID || event.Event.EventID() != wantID {
+			t.Fatalf("event ID = %q, metadata = %q, want %q", data.EventID, event.Event.EventID(), wantID)
+		}
 	}
 }

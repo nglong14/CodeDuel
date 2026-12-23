@@ -20,7 +20,7 @@ type JobEnqueuer interface {
 	Enqueue(context.Context, uuid.UUID) (string, error)
 }
 
-// Dispatcher bridges durable pending submissions to the Redis Judge Stream.
+// Dispatcher bridges durable pending submissions to the judge work queue.
 type Dispatcher struct {
 	db         *pgxpool.Pool
 	queue      JobEnqueuer
@@ -41,7 +41,7 @@ func NewDispatcher(db *pgxpool.Pool, queue JobEnqueuer, staleAfter time.Duration
 	return &Dispatcher{db: db, queue: queue, staleAfter: staleAfter, batchSize: batchSize}, nil
 }
 
-// Dispatch immediately enqueues one durable submission and marks it only after XADD.
+// Dispatch immediately enqueues one durable submission and marks it only after the queue accepts it.
 func (d *Dispatcher) Dispatch(ctx context.Context, submissionID uuid.UUID) error {
 	if d == nil || d.db == nil || d.queue == nil {
 		return errors.New("dispatch submission: missing dependency")
@@ -63,7 +63,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, submissionID uuid.UUID) error
 }
 
 // DispatchPending recovers pending rows that have never been enqueued or are stale.
-// The transaction deliberately spans XADD so competing Match replicas skip its rows.
+// The transaction deliberately spans enqueueing so competing Match replicas skip its rows.
 func (d *Dispatcher) DispatchPending(ctx context.Context) (int, error) {
 	if d == nil || d.db == nil || d.queue == nil {
 		return 0, errors.New("dispatch pending submissions: missing dependency")

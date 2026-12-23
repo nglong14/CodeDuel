@@ -12,6 +12,7 @@ import (
 
 	"github.com/nglong14/CodeDuel/internal/app"
 	accountauth "github.com/nglong14/CodeDuel/internal/auth"
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/infrastructure"
 	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/redisx"
@@ -43,7 +44,7 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 	service := submission.NewServiceWithDispatcher(deps.Postgres, dispatcher)
 	srv := &http.Server{
 		Addr:              deps.Config.Gateway.Addr,
-		Handler:           newHandlerWithSubmission(ctx, deps, registry, service.Accept),
+		Handler:           newHandlerWithSubmission(ctx, deps, registry, service.Accept, redisx.SubscribeUser(deps.Redis)),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
@@ -80,7 +81,7 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 }
 
 func newHandler(ctx context.Context, deps *app.Dependencies, registry *Registry) http.Handler {
-	return newHandlerWithSubmission(ctx, deps, registry, nil)
+	return newHandlerWithSubmission(ctx, deps, registry, nil, redisx.SubscribeUser(deps.Redis))
 }
 
 func newHandlerWithSubmission(
@@ -88,6 +89,7 @@ func newHandlerWithSubmission(
 	deps *app.Dependencies,
 	registry *Registry,
 	acceptSubmission func(context.Context, submission.Request) (uuid.UUID, error),
+	subscribe bus.SubscribeUser,
 ) http.Handler {
 	mux := http.NewServeMux()
 	authHandlers := newAuthHTTP(deps)
@@ -99,7 +101,7 @@ func newHandlerWithSubmission(
 	mux.HandleFunc("GET /api/me", authHandlers.me)
 	mux.HandleFunc("GET /api/me/match", matchHandlers.current)
 	mux.HandleFunc("GET /api/matches/{id}", matchHandlers.byID)
-	mux.HandleFunc("GET /ws", handleWS(ctx, deps, registry, acceptSubmission))
+	mux.HandleFunc("GET /ws", handleWS(ctx, deps, registry, acceptSubmission, subscribe))
 	return mux
 }
 
@@ -112,6 +114,7 @@ func handleWS(
 	deps *app.Dependencies,
 	registry *Registry,
 	acceptSubmission func(context.Context, submission.Request) (uuid.UUID, error),
+	subscribe bus.SubscribeUser,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		principal, err := AuthenticateWebSocket(
@@ -163,7 +166,7 @@ func handleWS(
 			return
 		}
 
-		sub, err := subscribeUser(r.Context(), deps.Redis, userID)
+		sub, err := subscribe(r.Context(), userID)
 		if err != nil {
 			deps.Logger.Warn("subscribe failed", "user_id", userID, "err", err)
 			c.closeSetupFailure()
@@ -186,7 +189,7 @@ func handleWS(
 			return
 		}
 		c.Send(ready)
-		go fanout(sub.Channel(), c)
+		go fanout(sub.Messages(), c)
 		deps.Logger.Info("connected", "user_id", userID, "connection_id", c.connectionID)
 		registry.Serve(c)
 		deps.Logger.Info("disconnected", "user_id", userID, "connection_id", c.connectionID)

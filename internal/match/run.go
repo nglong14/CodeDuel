@@ -30,9 +30,7 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 		func(callCtx context.Context, players [2]redisx.QueueMember) (CreatedMatch, error) {
 			return createMatch(callCtx, deps.Postgres, deps.Config.Match.Duration, players)
 		},
-		func(callCtx context.Context, route string, payload []byte) error {
-			return deps.Redis.Publish(callCtx, route, payload).Err()
-		},
+		redisx.PublishNotification(deps.Redis),
 	)
 	if err != nil {
 		return err
