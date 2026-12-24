@@ -80,8 +80,8 @@ func TestDecodeJudgeJob(t *testing.T) {
 			if job.DecodeErr == nil {
 				t.Fatalf("decoded job = %#v, want error", job)
 			}
-			if job.EntryID != "1-0" {
-				t.Fatalf("entry ID = %q, want 1-0", job.EntryID)
+			if job.DeliveryID != "1-0" {
+				t.Fatalf("entry ID = %q, want 1-0", job.DeliveryID)
 			}
 		})
 	}

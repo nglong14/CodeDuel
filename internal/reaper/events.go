@@ -7,21 +7,13 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/proto"
-	"github.com/nglong14/CodeDuel/internal/redisx"
 )
 
-const (
-	eventKindInfrastructureFailed = "infrastructure-failed"
-	eventKindMatchFinalized       = "match-finalized"
-)
+const eventKindMatchFinalized = "match-finalized"
 
-type publishedEvent struct {
-	RecipientID uuid.UUID
-	Payload     []byte
-}
-
-func buildFailedResultEvents(submissionID, requestID, matchID, playerID uuid.UUID, players [2]uuid.UUID, totalTests int) ([]publishedEvent, error) {
+func buildFailedResultEvents(ctx context.Context, submissionID, requestID, matchID, playerID uuid.UUID, players [2]uuid.UUID, totalTests int) ([]bus.Notification, error) {
 	if submissionID == uuid.Nil || requestID == uuid.Nil || matchID == uuid.Nil || playerID == uuid.Nil || totalTests < 0 ||
 		players[0] == uuid.Nil || players[1] == uuid.Nil || players[0] == players[1] ||
 		(playerID != players[0] && playerID != players[1]) {
@@ -29,10 +21,10 @@ func buildFailedResultEvents(submissionID, requestID, matchID, playerID uuid.UUI
 	}
 
 	failureKind := "infrastructure_error"
-	events := make([]publishedEvent, 0, len(players))
+	events := make([]bus.Notification, 0, len(players))
 	for _, recipientID := range players {
-		payload, err := proto.Encode(proto.TypeResult, proto.ResultData{
-			EventID:      proto.StableEventID(eventKindInfrastructureFailed, submissionID, recipientID).String(),
+		data := proto.ResultData{
+			EventID:      proto.StableEventID(proto.InfrastructureFailedEventKind, submissionID, recipientID).String(),
 			RequestID:    requestID.String(),
 			SubmissionID: submissionID.String(),
 			MatchID:      matchID.String(),
@@ -41,11 +33,12 @@ func buildFailedResultEvents(submissionID, requestID, matchID, playerID uuid.UUI
 			TestsPassed:  0,
 			TotalTests:   totalTests,
 			FailureKind:  &failureKind,
-		})
+		}
+		event, err := proto.EncodeJudgeCompletedV1(ctx, proto.JudgeCompletedV1Data{ResultData: data, RecipientID: recipientID.String()})
 		if err != nil {
 			return nil, fmt.Errorf("build failed result event for %s: %w", recipientID, err)
 		}
-		events = append(events, publishedEvent{RecipientID: recipientID, Payload: payload})
+		events = append(events, bus.Notification{Recipients: []uuid.UUID{recipientID}, Event: event})
 	}
 	return events, nil
 }
@@ -56,7 +49,7 @@ func buildMatchEndEvents(
 	scores [2]int,
 	totalTests int,
 	winner uuid.NullUUID,
-) ([]publishedEvent, error) {
+) ([]bus.Notification, error) {
 	if matchID == uuid.Nil || totalTests < 0 ||
 		players[0] == uuid.Nil || players[1] == uuid.Nil || players[0] == players[1] ||
 		scores[0] < 0 || scores[1] < 0 {
@@ -66,7 +59,7 @@ func buildMatchEndEvents(
 		return nil, errors.New("build match end events: winner is not a match player")
 	}
 
-	events := make([]publishedEvent, 0, len(players))
+	events := make([]bus.Notification, 0, len(players))
 	for index, recipientID := range players {
 		data := proto.MatchEndData{
 			EventID:     proto.StableEventID(eventKindMatchFinalized, matchID, recipientID).String(),
@@ -84,23 +77,24 @@ func buildMatchEndEvents(
 		} else {
 			data.Outcome = proto.OutcomeDraw
 		}
-		payload, err := proto.Encode(proto.TypeMatchEnd, data)
+		notification, err := bus.ClientNotification(recipientID, proto.TypeMatchEnd, data)
 		if err != nil {
 			return nil, fmt.Errorf("build match end event for %s: %w", recipientID, err)
 		}
-		events = append(events, publishedEvent{RecipientID: recipientID, Payload: payload})
+		notification.Event.Metadata = map[string]string{proto.HeaderEventID: data.EventID}
+		events = append(events, notification)
 	}
 	return events, nil
 }
 
-func (s *service) publishEvents(ctx context.Context, events []publishedEvent) error {
+func (s *service) publishEvents(ctx context.Context, events []bus.Notification) error {
 	if len(events) == 0 {
 		return nil
 	}
 	var publishErrors []error
 	for _, event := range events {
-		if err := s.publish(ctx, redisx.UserChannel(event.RecipientID), event.Payload); err != nil {
-			publishErrors = append(publishErrors, fmt.Errorf("publish to %s: %w", event.RecipientID, err))
+		if err := s.publish(ctx, event); err != nil {
+			publishErrors = append(publishErrors, fmt.Errorf("publish to %s: %w", event.Recipients, err))
 		}
 	}
 	return errors.Join(publishErrors...)

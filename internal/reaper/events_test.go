@@ -5,6 +5,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/proto"
 )
 
@@ -15,7 +16,7 @@ func TestBuildFailedResultEvents(t *testing.T) {
 	playerID := uuid.MustParse("11111111-1111-1111-1111-111111111111")
 	opponentID := uuid.MustParse("22222222-2222-2222-2222-222222222222")
 
-	events, err := buildFailedResultEvents(submissionID, requestID, matchID, playerID, [2]uuid.UUID{playerID, opponentID}, 3)
+	events, err := buildFailedResultEvents(t.Context(), submissionID, requestID, matchID, playerID, [2]uuid.UUID{playerID, opponentID}, 3)
 	if err != nil {
 		t.Fatalf("buildFailedResultEvents: %v", err)
 	}
@@ -25,10 +26,10 @@ func TestBuildFailedResultEvents(t *testing.T) {
 
 	for index, event := range events {
 		players := [2]uuid.UUID{playerID, opponentID}
-		if event.RecipientID != players[index] {
-			t.Fatalf("recipient %d = %s, want %s", index, event.RecipientID, players[index])
+		if event.Recipients[0] != players[index] {
+			t.Fatalf("recipient %d = %s, want %s", index, event.Recipients[0], players[index])
 		}
-		envelope, err := proto.Decode(event.Payload)
+		envelope, err := proto.Decode(notificationPayload(t, event))
 		if err != nil {
 			t.Fatalf("Decode: %v", err)
 		}
@@ -39,7 +40,7 @@ func TestBuildFailedResultEvents(t *testing.T) {
 		if err := envelope.DecodeData(&data); err != nil {
 			t.Fatalf("DecodeData: %v", err)
 		}
-		wantID := proto.StableEventID(eventKindInfrastructureFailed, submissionID, event.RecipientID).String()
+		wantID := proto.StableEventID(proto.InfrastructureFailedEventKind, submissionID, event.Recipients[0]).String()
 		if data.EventID != wantID || data.RequestID != requestID.String() ||
 			data.SubmissionID != submissionID.String() || data.MatchID != matchID.String() ||
 			data.PlayerID != playerID.String() || data.Verdict != proto.VerdictFailed ||
@@ -49,12 +50,12 @@ func TestBuildFailedResultEvents(t *testing.T) {
 		}
 	}
 
-	again, err := buildFailedResultEvents(submissionID, requestID, matchID, playerID, [2]uuid.UUID{playerID, opponentID}, 3)
+	again, err := buildFailedResultEvents(t.Context(), submissionID, requestID, matchID, playerID, [2]uuid.UUID{playerID, opponentID}, 3)
 	if err != nil {
 		t.Fatalf("buildFailedResultEvents second: %v", err)
 	}
 	for index := range events {
-		if string(again[index].Payload) != string(events[index].Payload) {
+		if string(again[index].Event.Payload) != string(events[index].Event.Payload) {
 			t.Fatal("failed result event is not stable")
 		}
 	}
@@ -77,10 +78,10 @@ func TestBuildMatchEndEvents(t *testing.T) {
 		wantOutcomes := []string{proto.OutcomeWin, proto.OutcomeLoss}
 		wantScores := []int{2, 1}
 		for index, event := range events {
-			if event.RecipientID != players[index] {
-				t.Fatalf("recipient %d = %s, want %s", index, event.RecipientID, players[index])
+			if event.Recipients[0] != players[index] {
+				t.Fatalf("recipient %d = %s, want %s", index, event.Recipients[0], players[index])
 			}
-			data := decodeMatchEnd(t, event.Payload)
+			data := decodeMatchEnd(t, notificationPayload(t, event))
 			if data.EventID != proto.StableEventID(eventKindMatchFinalized, matchID, players[index]).String() {
 				t.Fatalf("event ID %d = %s", index, data.EventID)
 			}
@@ -100,7 +101,7 @@ func TestBuildMatchEndEvents(t *testing.T) {
 			t.Fatalf("event count = %d, want 2", len(events))
 		}
 		for index, event := range events {
-			data := decodeMatchEnd(t, event.Payload)
+			data := decodeMatchEnd(t, notificationPayload(t, event))
 			if data.WinnerID != "" || data.Outcome != proto.OutcomeDraw || data.TestsPassed != 0 || data.TotalTests != 3 {
 				t.Fatalf("draw event %d = %#v", index, data)
 			}
@@ -122,4 +123,13 @@ func decodeMatchEnd(t *testing.T, payload []byte) proto.MatchEndData {
 		t.Fatalf("DecodeData: %v", err)
 	}
 	return data
+}
+
+func notificationPayload(t *testing.T, event bus.Notification) []byte {
+	t.Helper()
+	payload, err := event.ClientPayload()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
 }

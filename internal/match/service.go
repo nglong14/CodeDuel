@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/redisx"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
@@ -32,8 +33,8 @@ type service struct {
 	logger        *slog.Logger
 	queue         pairQueue
 	create        func(context.Context, [2]redisx.QueueMember) (CreatedMatch, error)
-	publish       func(context.Context, string, []byte) error
-	encode        func(string, any) ([]byte, error)
+	publish       bus.PublishNotification
+	encode        func(context.Context, proto.MatchCreatedV1Data) (proto.Event, error)
 	pollInterval  time.Duration
 	retryInterval time.Duration
 	pendingMu     sync.Mutex
@@ -101,10 +102,13 @@ func (s *service) step(ctx context.Context) time.Duration {
 
 	telemetry.MatchesCreated.Add(ctx, 1)
 	span.SetAttributes(attribute.String("match.id", created.MatchID.String()))
-	payload, err := s.encode(proto.TypeMatchStart, proto.MatchStartData{
-		MatchID:   created.MatchID.String(),
-		ProblemID: created.ProblemID.String(),
-		Deadline:  created.Deadline,
+	event, err := s.encode(ctx, proto.MatchCreatedV1Data{
+		MatchStartData: proto.MatchStartData{
+			MatchID:   created.MatchID.String(),
+			ProblemID: created.ProblemID.String(),
+			Deadline:  created.Deadline,
+		},
+		RecipientIDs: []string{players[0].UserID.String(), players[1].UserID.String()},
 	})
 	if err != nil {
 		span.SetStatus(codes.Error, "match notification encoding failed")
@@ -112,16 +116,9 @@ func (s *service) step(ctx context.Context) time.Duration {
 		return s.retryInterval
 	}
 
-	publishFailed := false
-	for _, player := range players {
-		if err := s.publish(ctx, player.Route, payload); err != nil {
-			publishFailed = true
-			s.logger.Error("publish match start failed",
-				"match_id", created.MatchID,
-				"user_id", player.UserID,
-				"err", err,
-			)
-		}
+	publishErr := s.publish(ctx, bus.Notification{Recipients: []uuid.UUID{players[0].UserID, players[1].UserID}, Event: event})
+	if publishErr != nil {
+		s.logger.Error("publish match start failed", "match_id", created.MatchID, "err", publishErr)
 	}
 	s.logger.InfoContext(ctx, "match created",
 		"match_id", created.MatchID,
@@ -130,7 +127,7 @@ func (s *service) step(ctx context.Context) time.Duration {
 		"player_2", players[1].UserID,
 		"deadline", created.Deadline,
 	)
-	if publishFailed {
+	if publishErr != nil {
 		span.SetStatus(codes.Error, "match notification failed")
 		return s.retryInterval
 	}
@@ -153,7 +150,7 @@ func (s *service) handleIneligiblePlayers(
 		if activeErr != nil {
 			if matchID, active := activeErr.MatchFor(userID); active {
 				s.logger.Warn("dropping queued player with active match", "user_id", userID, "match_id", matchID)
-				s.publishActiveMatchError(ctx, entry.Member.Route, matchID)
+				s.publishActiveMatchError(ctx, entry.Member.UserID, matchID)
 				continue
 			}
 		}
@@ -197,8 +194,8 @@ func (s *service) restorePending(ctx context.Context) bool {
 	return true
 }
 
-func (s *service) publishActiveMatchError(ctx context.Context, route string, matchID uuid.UUID) {
-	payload, err := s.encode(proto.TypeError, proto.ErrorData{
+func (s *service) publishActiveMatchError(ctx context.Context, userID uuid.UUID, matchID uuid.UUID) {
+	notification, err := bus.ClientNotification(userID, proto.TypeError, proto.ErrorData{
 		Code:    "already_in_match",
 		Message: "player already has an active match",
 		MatchID: matchID.String(),
@@ -207,7 +204,7 @@ func (s *service) publishActiveMatchError(ctx context.Context, route string, mat
 		s.logger.Error("encode active match error", "match_id", matchID, "err", err)
 		return
 	}
-	if err := s.publish(ctx, route, payload); err != nil {
+	if err := s.publish(ctx, notification); err != nil {
 		s.logger.Error("publish active match error", "match_id", matchID, "err", err)
 	}
 }
@@ -216,7 +213,7 @@ func newService(
 	logger *slog.Logger,
 	queue pairQueue,
 	create func(context.Context, [2]redisx.QueueMember) (CreatedMatch, error),
-	publish func(context.Context, string, []byte) error,
+	publish bus.PublishNotification,
 ) (*service, error) {
 	if logger == nil || queue == nil || create == nil || publish == nil {
 		return nil, fmt.Errorf("initialize match service: missing dependency")
@@ -226,7 +223,7 @@ func newService(
 		queue:         queue,
 		create:        create,
 		publish:       publish,
-		encode:        proto.Encode,
+		encode:        proto.EncodeMatchCreatedV1,
 		pollInterval:  defaultPollInterval,
 		retryInterval: defaultRetryInterval,
 	}, nil

@@ -7,6 +7,7 @@ import (
 
 	"go.opentelemetry.io/otel/propagation"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -31,19 +32,19 @@ func EncodeUserEvent(ctx context.Context, payload []byte) ([]byte, error) {
 	return json.Marshal(userEvent{Version: userEventVersion, Payload: payload, Trace: fields})
 }
 
-// DecodeUserEvent also accepts the raw client messages used by legacy publishers.
-func DecodeUserEvent(ctx context.Context, raw []byte) (context.Context, []byte, bool, error) {
+// decodeUserDelivery also accepts the raw messages used by legacy publishers.
+func decodeUserDelivery(raw []byte) bus.UserDelivery {
 	var event userEvent
 	err := json.Unmarshal(raw, &event)
 	if event.Version == 0 {
-		return ctx, raw, false, nil
+		return bus.UserDelivery{Payload: raw}
 	}
 	if err != nil || event.Version != userEventVersion || len(event.Payload) == 0 {
-		return ctx, nil, false, errors.New("invalid user event envelope")
+		return bus.UserDelivery{DecodeErr: errors.New("invalid user event envelope")}
 	}
 	var fields propagation.MapCarrier
-	if err := json.Unmarshal(event.Trace, &fields); err == nil {
-		ctx = telemetry.Extract(ctx, fields)
+	if err := json.Unmarshal(event.Trace, &fields); err != nil {
+		fields = nil
 	}
-	return ctx, event.Payload, true, nil
+	return bus.UserDelivery{Payload: event.Payload, Trace: fields, Traced: true}
 }

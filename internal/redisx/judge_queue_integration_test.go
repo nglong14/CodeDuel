@@ -56,10 +56,10 @@ func TestJudgeQueueIntegration(t *testing.T) {
 		}
 
 		for _, job := range append(first, second...) {
-			if err := queue.Finalize(ctx, job.EntryID); err != nil {
+			if err := queue.Finalize(ctx, job.DeliveryID); err != nil {
 				t.Fatalf("Finalize: %v", err)
 			}
-			if err := queue.Finalize(ctx, job.EntryID); err != nil {
+			if err := queue.Finalize(ctx, job.DeliveryID); err != nil {
 				t.Fatalf("idempotent Finalize: %v", err)
 			}
 		}
@@ -82,10 +82,10 @@ func TestJudgeQueueIntegration(t *testing.T) {
 			t.Fatalf("XADD malformed job: %v", err)
 		}
 		jobs, err := queue.Read(ctx, "consumer", 1, time.Second)
-		if err != nil || len(jobs) != 1 || jobs[0].DecodeErr == nil || jobs[0].EntryID == "" {
+		if err != nil || len(jobs) != 1 || jobs[0].DecodeErr == nil || jobs[0].DeliveryID == "" {
 			t.Fatalf("Read malformed = %#v, %v", jobs, err)
 		}
-		if err := queue.Finalize(ctx, jobs[0].EntryID); err != nil {
+		if err := queue.Finalize(ctx, jobs[0].DeliveryID); err != nil {
 			t.Fatalf("Finalize malformed: %v", err)
 		}
 	})
@@ -136,7 +136,7 @@ func TestJudgeQueueIntegration(t *testing.T) {
 		if err != nil || next == "" || len(reclaimed) != 1 || reclaimed[0].SubmissionID != idleID || reclaimed[0].DecodeErr != nil {
 			t.Fatalf("ReclaimIdle idle = %#v, next %q, %v", reclaimed, next, err)
 		}
-		if err := queue.Finalize(ctx, reclaimed[0].EntryID); err != nil {
+		if err := queue.Finalize(ctx, reclaimed[0].DeliveryID); err != nil {
 			t.Fatalf("Finalize reclaimed: %v", err)
 		}
 		pending, err := rdb.XPending(ctx, JudgeJobsKey, JudgeConsumerGroup).Result()

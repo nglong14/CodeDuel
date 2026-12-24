@@ -39,6 +39,10 @@ const (
 	MaxSubmissionCodeBytes = 64 << 10
 )
 
+// InfrastructureFailedEventKind identifies the terminal result emitted by both
+// Reaper and Judge when recovering an exhausted submission.
+const InfrastructureFailedEventKind = "infrastructure-failed"
+
 var eventIDNamespace = uuid.MustParse("ed186aa4-1a2e-5df6-8cc8-16de9f6d82e0")
 
 // StableEventID is a deterministic UUID for a publishable event so retries can

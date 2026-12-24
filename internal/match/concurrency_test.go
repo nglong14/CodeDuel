@@ -8,6 +8,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/redisx"
 )
 
@@ -19,7 +20,7 @@ func TestServiceConcurrentStepsUseQueueAtomicity(t *testing.T) {
 		func(context.Context, [2]redisx.QueueMember) (CreatedMatch, error) {
 			return CreatedMatch{MatchID: uuid.New(), ProblemID: uuid.New(), Deadline: time.Now()}, nil
 		},
-		func(context.Context, string, []byte) error { return nil },
+		func(context.Context, bus.Notification) error { return nil },
 	)
 	var wg sync.WaitGroup
 	for range 4 {

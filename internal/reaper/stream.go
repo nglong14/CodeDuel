@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"github.com/nglong14/CodeDuel/internal/redisx"
+	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -17,10 +17,13 @@ func (s *service) sweepStream(ctx context.Context, conn *pgxpool.Conn) error {
 	if s == nil || s.queue == nil || conn == nil {
 		return errors.New("sweep stream: missing dependency")
 	}
-	jobs, _, err := s.queue.ReclaimIdle(ctx, s.consumer, s.cfg.StreamMinIdle, "0-0", int64(s.cfg.BatchSize))
+	jobs, next, err := s.queue.RecoverIdle(ctx, s.consumer, s.cfg.StreamMinIdle, s.streamCursor, int64(s.cfg.BatchSize))
 	if err != nil {
 		return fmt.Errorf("sweep stream: reclaim idle jobs: %w", err)
 	}
+	// Continue the scan on the next tick, even when this page contains no idle
+	// jobs. This keeps each sweep bounded by BatchSize without starving later entries.
+	s.streamCursor = next
 	if len(jobs) == 0 {
 		return nil
 	}
@@ -33,7 +36,7 @@ func (s *service) sweepStream(ctx context.Context, conn *pgxpool.Conn) error {
 				firstErr = err
 			}
 			s.logger.Warn("reclaim stream job failed",
-				"entry_id", job.EntryID,
+				"entry_id", job.DeliveryID,
 				"submission_id", job.SubmissionID,
 				"err", err,
 			)
@@ -47,13 +50,13 @@ func (s *service) sweepStream(ctx context.Context, conn *pgxpool.Conn) error {
 	return firstErr
 }
 
-func (s *service) handleReclaimedJob(ctx context.Context, conn *pgxpool.Conn, job redisx.JudgeJob) error {
-	if job.EntryID == "" {
+func (s *service) handleReclaimedJob(ctx context.Context, conn *pgxpool.Conn, job bus.JudgeJob) error {
+	if job.DeliveryID == "" {
 		return errors.New("reclaim stream job: missing entry ID")
 	}
 	if job.DecodeErr != nil {
-		s.logger.Warn("discard malformed reclaimed judge job", "entry_id", job.EntryID, "err", job.DecodeErr)
-		return s.queue.Finalize(ctx, job.EntryID)
+		s.logger.Warn("discard malformed reclaimed judge job", "entry_id", job.DeliveryID, "err", job.DecodeErr)
+		return s.queue.Finalize(ctx, job.DeliveryID)
 	}
 
 	status, found, err := lookupSubmissionStatus(ctx, conn, job.SubmissionID)
@@ -62,10 +65,10 @@ func (s *service) handleReclaimedJob(ctx context.Context, conn *pgxpool.Conn, jo
 	}
 	if !found {
 		s.logger.Warn("discard reclaimed job for missing submission",
-			"entry_id", job.EntryID,
+			"entry_id", job.DeliveryID,
 			"submission_id", job.SubmissionID,
 		)
-		return s.queue.Finalize(ctx, job.EntryID)
+		return s.queue.Finalize(ctx, job.DeliveryID)
 	}
 	switch status {
 	case "pending", "completed":
@@ -74,7 +77,7 @@ func (s *service) handleReclaimedJob(ctx context.Context, conn *pgxpool.Conn, jo
 			return fmt.Errorf("dispatch replacement job %s: %w", job.SubmissionID, err)
 		}
 		telemetry.CountReaperActions(ctx, "stream_redispatched", 1)
-		return s.queue.Finalize(ctx, job.EntryID)
+		return s.queue.Finalize(ctx, job.DeliveryID)
 	case "running":
 		return nil
 	default:
