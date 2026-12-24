@@ -139,10 +139,17 @@ func (q *JudgeQueue) Read(ctx context.Context, consumer string, count int64, blo
 	return jobs, nil
 }
 
-// RecoverIdle claims a batch of abandoned deliveries for recovery.
-func (q *JudgeQueue) RecoverIdle(ctx context.Context, consumer string, minIdle time.Duration, count int64) ([]bus.JudgeJob, error) {
-	jobs, _, err := q.ReclaimIdle(ctx, consumer, minIdle, "0-0", count)
-	return jobs, err
+// RecoverIdle claims a batch of abandoned deliveries for recovery. An empty
+// cursor starts a scan, and an empty returned cursor marks its end.
+func (q *JudgeQueue) RecoverIdle(ctx context.Context, consumer string, minIdle time.Duration, cursor string, count int64) ([]bus.JudgeJob, string, error) {
+	if cursor == "" {
+		cursor = "0-0"
+	}
+	jobs, next, err := q.ReclaimIdle(ctx, consumer, minIdle, cursor, count)
+	if next == "0-0" {
+		next = ""
+	}
+	return jobs, next, err
 }
 
 // ReclaimIdle claims abandoned PEL entries whose idle time meets minIdle.

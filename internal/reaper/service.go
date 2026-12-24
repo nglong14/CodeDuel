@@ -23,7 +23,7 @@ const (
 )
 
 type recoveryQueue interface {
-	RecoverIdle(context.Context, string, time.Duration, int64) ([]bus.JudgeJob, error)
+	RecoverIdle(context.Context, string, time.Duration, string, int64) ([]bus.JudgeJob, string, error)
 	Finalize(context.Context, string) error
 }
 
@@ -32,13 +32,14 @@ type submissionDispatcher interface {
 }
 
 type service struct {
-	logger     *slog.Logger
-	pool       *pgxpool.Pool
-	queue      recoveryQueue
-	dispatcher submissionDispatcher
-	publish    bus.PublishNotification
-	consumer   string
-	cfg        config.ReaperConfig
+	logger       *slog.Logger
+	pool         *pgxpool.Pool
+	queue        recoveryQueue
+	dispatcher   submissionDispatcher
+	publish      bus.PublishNotification
+	consumer     string
+	cfg          config.ReaperConfig
+	streamCursor string
 }
 
 func newService(

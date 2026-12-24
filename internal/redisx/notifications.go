@@ -51,7 +51,8 @@ func SubscribeUser(client *redis.Client) bus.SubscribeUser {
 			messages: make(chan bus.UserDelivery),
 			done:     make(chan struct{}),
 		}
-		go subscription.forward()
+		ch := sub.Channel()
+		go subscription.forward(ch)
 		return subscription, nil
 	}
 }
@@ -76,9 +77,8 @@ func (s *userSubscription) Close() error {
 	return s.closeErr
 }
 
-func (s *userSubscription) forward() {
+func (s *userSubscription) forward(ch <-chan *redis.Message) {
 	defer close(s.messages)
-	ch := s.sub.Channel()
 	for {
 		select {
 		case <-s.done:

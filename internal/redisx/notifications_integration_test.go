@@ -124,3 +124,26 @@ func receiveNotification(t *testing.T, ctx context.Context, sub bus.UserSubscrip
 		return bus.UserDelivery{}
 	}
 }
+
+func TestNotificationImmediateCloseIntegration(t *testing.T) {
+	client := integrationRedis(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for range 20 {
+		sub, err := SubscribeUser(client)(ctx, uuid.New())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sub.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case _, ok := <-sub.Messages():
+			if ok {
+				t.Fatal("subscription remained open")
+			}
+		case <-ctx.Done():
+			t.Fatal("subscription did not close")
+		}
+	}
+}

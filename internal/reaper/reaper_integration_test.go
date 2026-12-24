@@ -211,6 +211,44 @@ func TestReaperStreamSweepIntegration(t *testing.T) {
 			t.Fatalf("stream length = %d, want 1", rdb.XLen(ctx, redisx.JudgeJobsKey).Val())
 		}
 	})
+
+	t.Run("recovery advances past live entries between ticks", func(t *testing.T) {
+		flushReaperRedis(t, rdb)
+		if err := queue.EnsureGroup(ctx); err != nil {
+			t.Fatal(err)
+		}
+		svc, _ := newReaperIntegrationService(t, pool, rdb, 0)
+		svc.cfg.BatchSize = 1
+		live := reaperIntegrationFixture(t, pool, reaperFixtureOpts{
+			MatchStatus: "active", Deadline: time.Hour, SubmissionStatus: "running",
+			Attempts: 1, LeaseAge: time.Hour,
+		})
+		abandoned := reaperIntegrationFixture(t, pool, reaperFixtureOpts{
+			MatchStatus: "active", Deadline: time.Hour, SubmissionStatus: "pending",
+		})
+		for _, id := range []uuid.UUID{live.submissionID, abandoned.submissionID} {
+			if _, err := queue.Enqueue(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		jobs, err := queue.Read(ctx, "abandoned-judge", 2, time.Second)
+		if err != nil || len(jobs) != 2 {
+			t.Fatalf("Read = %#v, %v", jobs, err)
+		}
+		for range 2 {
+			if err := svc.tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pending, err := rdb.XPending(ctx, redisx.JudgeJobsKey, redisx.JudgeConsumerGroup).Result()
+		if err != nil || pending.Count != 1 {
+			t.Fatalf("pending = %#v, %v; want only the live entry", pending, err)
+		}
+		replacement, err := queue.Read(ctx, "live-judge", 1, time.Second)
+		if err != nil || len(replacement) != 1 || replacement[0].SubmissionID != abandoned.submissionID {
+			t.Fatalf("replacement = %#v, %v", replacement, err)
+		}
+	})
 }
 
 func TestReaperMatchFinalizationIntegration(t *testing.T) {

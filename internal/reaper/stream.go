@@ -17,10 +17,13 @@ func (s *service) sweepStream(ctx context.Context, conn *pgxpool.Conn) error {
 	if s == nil || s.queue == nil || conn == nil {
 		return errors.New("sweep stream: missing dependency")
 	}
-	jobs, err := s.queue.RecoverIdle(ctx, s.consumer, s.cfg.StreamMinIdle, int64(s.cfg.BatchSize))
+	jobs, next, err := s.queue.RecoverIdle(ctx, s.consumer, s.cfg.StreamMinIdle, s.streamCursor, int64(s.cfg.BatchSize))
 	if err != nil {
 		return fmt.Errorf("sweep stream: reclaim idle jobs: %w", err)
 	}
+	// Continue the scan on the next tick, even when this page contains no idle
+	// jobs. This keeps each sweep bounded by BatchSize without starving later entries.
+	s.streamCursor = next
 	if len(jobs) == 0 {
 		return nil
 	}
