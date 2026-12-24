@@ -15,7 +15,7 @@ DEV_SEED_FILE := deploy/dev/seed_users.sql
 help:
 	@echo "CodeDuel targets:"
 	@echo "  make up            Start the core stack and observability services"
-	@echo "  make up-infra      Start only Postgres + Redis"
+	@echo "  make up-infra      Start only Postgres, Redis, and NATS"
 	@echo "  make up-judge      Start the dev Judge after 'make up' and 'make sandbox-images'"
 	@echo "  make down          Stop the core stack"
 	@echo "  make down-judge    Stop the Judge"
@@ -26,7 +26,7 @@ help:
 	@echo "  make lint          Run golangci-lint"
 	@echo "  make compose-check Validate both Compose files"
 	@echo "  make k8s-check     Render both Kustomize overlays (deploy/k8s/overlays/{dev,prod})"
-	@echo "  make test-integration  Start infra and run Redis/PostgreSQL integration tests"
+	@echo "  make test-integration  Start infra and run PostgreSQL, Redis, and NATS integration tests"
 	@echo "  make test-integration-run  Run integration tests only (services must already exist)"
 	@echo "  make sandbox-images  Build pinned Judge sandbox images"
 	@echo "  make test-docker-integration  Run opt-in Judge sandbox tests"
@@ -48,7 +48,7 @@ up:
 	docker compose -f $(COMPOSE_FILE) up -d --wait
 
 up-infra:
-	docker compose -f $(COMPOSE_FILE) up -d --wait postgres redis
+	docker compose -f $(COMPOSE_FILE) up -d --wait postgres redis nats
 
 up-judge:
 	docker compose -f $(COMPOSE_JUDGE_FILE) -f $(COMPOSE_JUDGE_TELEMETRY_FILE) up -d
@@ -97,10 +97,10 @@ k8s-check:
 	fi
 
 test-integration: up-infra
-	CODEDUEL_INTEGRATION=1 $(GO) test -race -count=1 ./internal/infrastructure/... ./internal/auth/... ./internal/redisx/... ./internal/match/... ./internal/submission/... ./internal/judge/... ./internal/reaper/... ./internal/gateway/...
+	$(MAKE) test-integration-run
 
 test-integration-run:
-	CODEDUEL_INTEGRATION=1 $(GO) test -race -count=1 ./internal/infrastructure/... ./internal/auth/... ./internal/redisx/... ./internal/match/... ./internal/submission/... ./internal/judge/... ./internal/reaper/... ./internal/gateway/...
+	CODEDUEL_INTEGRATION=1 $(GO) test -race -count=1 ./internal/bus/... ./internal/infrastructure/... ./internal/auth/... ./internal/redisx/... ./internal/match/... ./internal/submission/... ./internal/judge/... ./internal/reaper/... ./internal/gateway/...
 
 sandbox-images:
 	docker build --pull -t codeduel/sandbox-python:3.13 deploy/sandbox/python

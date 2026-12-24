@@ -194,13 +194,13 @@ go build -v ./...
 go test ./... -race
 ```
 
-Run Redis/PostgreSQL integration tests with:
+Run the PostgreSQL, Redis, and NATS integration tests.
 
 ```sh
 make test-integration
 ```
 
-Use `make test-integration-run` if dependencies are already running. Integration tests are opt-in through `CODEDUEL_INTEGRATION=1`; they default to Redis DB 15 and temporary PostgreSQL databases. `REDIS_TEST_ADDR` and `POSTGRES_TEST_DSN` override the test connections. Use disposable test services.
+Use `make test-integration-run` if dependencies are already running. Integration tests are opt-in through `CODEDUEL_INTEGRATION=1`. They use Redis DB 15, temporary PostgreSQL databases, and isolated JetStream streams. Set `REDIS_TEST_ADDR`, `POSTGRES_TEST_DSN`, or `NATS_TEST_URL` to override the connections. NATS defaults to `nats://127.0.0.1:4222`. Use disposable test services.
 
 `make test-docker-integration` builds and exercises real Docker sandbox containers with `CODEDUEL_DOCKER_INTEGRATION=1`; run it only on a disposable local or dedicated Judge host.
 
