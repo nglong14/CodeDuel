@@ -19,9 +19,9 @@ const (
 	advisoryDurable  = "dead-letter"
 	deadLetterStream = "SUBMISSION_DLQ"
 
-	eventMaxAge   = 24 * time.Hour
-	eventMaxMsgs  = 100_000
-	eventMaxBytes = 256 * 1024 * 1024
+	streamMaxAge   = 24 * time.Hour
+	streamMaxMsgs  = 100_000
+	streamMaxBytes = 256 * 1024 * 1024
 )
 
 // JetStreamOptions controls broker delivery limits when creating the submission
@@ -132,7 +132,7 @@ func (b *JetStream) provision(ctx context.Context, options JetStreamOptions) err
 		return jetstream.StreamConfig{
 			Name: b.stream(name), Subjects: []string{b.subject(subject)},
 			Storage: jetstream.FileStorage, Retention: jetstream.LimitsPolicy,
-			MaxAge: eventMaxAge, MaxMsgs: eventMaxMsgs, MaxBytes: eventMaxBytes,
+			MaxAge: streamMaxAge, MaxMsgs: streamMaxMsgs, MaxBytes: streamMaxBytes,
 			Discard: jetstream.DiscardOld, Duplicates: dedupWindow,
 		}
 	}
@@ -140,6 +140,7 @@ func (b *JetStream) provision(ctx context.Context, options JetStreamOptions) err
 		{
 			Name: b.stream(advisoryStream), Subjects: []string{b.advisorySubject()},
 			Storage: jetstream.FileStorage, Retention: jetstream.WorkQueuePolicy,
+			MaxAge: streamMaxAge, MaxMsgs: streamMaxMsgs, MaxBytes: streamMaxBytes,
 		},
 		limitsStream(deadLetterStream, SubmissionDeadLetterSubject),
 		limitsStream(MatchEvents, proto.EventMatchCreatedV1),
@@ -147,6 +148,7 @@ func (b *JetStream) provision(ctx context.Context, options JetStreamOptions) err
 		{
 			Name: b.stream(Submissions), Subjects: []string{b.subject(proto.EventSubmissionCreatedV1)},
 			Storage: jetstream.FileStorage, Retention: jetstream.WorkQueuePolicy,
+			MaxAge: streamMaxAge, MaxMsgs: streamMaxMsgs, MaxBytes: streamMaxBytes,
 			Duplicates: dedupWindow,
 		},
 	}
@@ -360,9 +362,9 @@ func headerValue(headers nats.Header, key string) string {
 	if value := headers.Get(key); value != "" {
 		return value
 	}
-	for name := range headers {
-		if strings.EqualFold(key, name) {
-			return headers.Get(name)
+	for name, values := range headers {
+		if strings.EqualFold(key, name) && len(values) > 0 && values[0] != "" {
+			return values[0]
 		}
 	}
 	return ""

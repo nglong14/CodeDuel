@@ -98,6 +98,16 @@ func TestJetStreamProvisionAndResume(t *testing.T) {
 	if config.AckWait != initialLimits.WorkAckWait || config.MaxDeliver != initialLimits.WorkMaxDeliver {
 		t.Fatalf("opening with default options reset the worker limits to %s and %d", config.AckWait, config.MaxDeliver)
 	}
+	for _, name := range []string{Submissions, advisoryStream} {
+		stream, err := reopened.js.Stream(ctx, b.stream(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := stream.CachedInfo()
+		if info.Config.MaxAge != streamMaxAge || info.Config.MaxMsgs != streamMaxMsgs || info.Config.MaxBytes != streamMaxBytes {
+			t.Fatalf("%s storage bounds = %s, %d, %d", name, info.Config.MaxAge, info.Config.MaxMsgs, info.Config.MaxBytes)
+		}
+	}
 	updatedLimits := JetStreamOptions{WorkAckWait: 4 * time.Minute, WorkMaxDeliver: 9}
 	if err := reopened.ConfigureWorkQueue(ctx, updatedLimits); err != nil {
 		t.Fatal(err)

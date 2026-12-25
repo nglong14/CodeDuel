@@ -14,8 +14,10 @@ an existing durable. The live CodeDuel roles currently use Redis.
 | `SUBMISSION_ADVISORIES` | `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.SUBMISSIONS.judge` | Work queue. The `dead-letter` pull durable removes advisories after processing. |
 | `SUBMISSION_DLQ` | `submission.created.v1.dlq` | Limits-based retention for exhausted submissions. |
 
-All streams use file storage. Limits-based streams discard the oldest records
-at 24 hours, 100,000 messages, or 256 MiB, whichever comes first. Event publishes
+All streams use file storage and cap retention at 24 hours, 100,000 messages, or
+256 MiB, whichever comes first. Limits-based streams discard the oldest records
+at those bounds; work queues enforce the same bounds and also remove messages on
+acknowledgment. Event publishes
 use the event ID as `Nats-Msg-Id`. The submission, match, user, and DLQ streams
 deduplicate publishes for ten minutes within each stream. Consumers explicitly
 acknowledge individual deliveries. Submission workers default to a two-minute

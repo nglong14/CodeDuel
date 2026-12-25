@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
@@ -29,6 +30,8 @@ type maxDeliveryAdvisory struct {
 	Attempts uint64 `json:"deliveries"`
 }
 
+var errInvalidAdvisory = errors.New("invalid max-delivery advisory")
+
 // RunDeadLetters transfers exhausted submission jobs until ctx is canceled
 // or an operation fails. The caller gets the error and the persisted advisory
 // stays eligible for retry when the handler is started again.
@@ -39,6 +42,13 @@ func (b *JetStream) RunDeadLetters(ctx context.Context) error {
 			return err
 		}
 		if err := b.moveDeadLetter(ctx, msg.Data()); err != nil {
+			if errors.Is(err, errInvalidAdvisory) {
+				if ackErr := msg.DoubleAck(ctx); ackErr != nil {
+					return fmt.Errorf("acknowledge invalid max-delivery advisory: %w", ackErr)
+				}
+				slog.Warn("discarded invalid max-delivery advisory", "error", err)
+				continue
+			}
 			if b.check(ctx) == nil {
 				err = errors.Join(err, msg.NakWithDelay(time.Second))
 			}
@@ -53,10 +63,10 @@ func (b *JetStream) RunDeadLetters(ctx context.Context) error {
 func (b *JetStream) moveDeadLetter(ctx context.Context, payload []byte) error {
 	var advisory maxDeliveryAdvisory
 	if err := json.Unmarshal(payload, &advisory); err != nil {
-		return fmt.Errorf("decode max-delivery advisory: %w", err)
+		return fmt.Errorf("%w: decode payload: %w", errInvalidAdvisory, err)
 	}
 	if advisory.Stream != b.stream(Submissions) || advisory.Consumer != workDurable || advisory.Sequence == 0 || advisory.Attempts == 0 {
-		return fmt.Errorf("unexpected max-delivery advisory: %+v", advisory)
+		return fmt.Errorf("%w: unexpected fields: %+v", errInvalidAdvisory, advisory)
 	}
 	job, err := b.jobs.GetMsg(ctx, advisory.Sequence)
 	if errors.Is(err, jetstream.ErrMsgNotFound) {
