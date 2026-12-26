@@ -82,14 +82,14 @@ func (e *closeTrackingExecutor) Close() error {
 }
 
 func TestRunJudgeWorkersBoundsConcurrency(t *testing.T) {
-	jobs := make([]bus.JudgeJob, 4)
-	for index := range jobs {
-		jobs[index] = bus.JudgeJob{DeliveryID: uuid.NewString(), SubmissionID: uuid.New()}
+	const jobs = 4
+	queue := bus.NewMemory()
+	for range jobs {
+		publishJob(t, queue, uuid.New())
 	}
-	queue := newMultiJobQueue(jobs)
 	store := concurrentTestStore{}
 	var active, maximum, executions atomic.Int32
-	started := make(chan struct{}, len(jobs))
+	started := make(chan struct{}, jobs)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseWorkers := func() { releaseOnce.Do(func() { close(release) }) }
@@ -110,7 +110,7 @@ func TestRunJudgeWorkersBoundsConcurrency(t *testing.T) {
 	})
 	workers := make([]*judgeService, 2)
 	for index := range workers {
-		workers[index] = newTestJudgeService(queue, store, executor, func(context.Context, bus.Notification) error { return nil })
+		workers[index] = newTestJudgeService(queue.Worker(), store, executor, func(context.Context, bus.Notification) error { return nil })
 		workers[index].consumer = "bounded-consumer-" + uuid.NewString()
 	}
 
@@ -123,20 +123,24 @@ func TestRunJudgeWorkersBoundsConcurrency(t *testing.T) {
 	receiveJudgeTest(t, started, "first worker start")
 	receiveJudgeTest(t, started, "second worker start")
 	releaseWorkers()
-	receiveJudgeTest(t, queue.allDeleted, "all jobs finalized")
+	for range jobs - 2 {
+		receiveJudgeTest(t, started, "remaining worker start")
+	}
 	cancel()
 	if err := receiveJudgeTest(t, done, "bounded workers stop"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("runJudgeWorkers error = %v, want context cancellation", err)
 	}
-	if executions.Load() != int32(len(jobs)) || maximum.Load() != int32(len(workers)) {
+	assertSettlement(t, queue, true)
+	if executions.Load() != int32(jobs) || maximum.Load() != int32(len(workers)) {
 		t.Fatalf("executions/max concurrency = %d/%d, want %d/%d",
-			executions.Load(), maximum.Load(), len(jobs), len(workers))
+			executions.Load(), maximum.Load(), jobs, len(workers))
 	}
 }
 
 func TestRunJudgeWorkersDrainsInFlightJob(t *testing.T) {
 	claimed := testClaimedSubmission()
-	queue := &singleJobQueue{job: bus.JudgeJob{DeliveryID: "1-0", SubmissionID: claimed.SubmissionID}}
+	queue := bus.NewMemory()
+	publishJob(t, queue, claimed.SubmissionID)
 	store := &fakeSubmissionStore{
 		claim: claimResult{Kind: claimAcquired, Claimed: claimed},
 		completion: completionResult{
@@ -150,7 +154,7 @@ func TestRunJudgeWorkersDrainsInFlightJob(t *testing.T) {
 	var releaseOnce sync.Once
 	releaseWorker := func() { releaseOnce.Do(func() { close(release) }) }
 	defer releaseWorker()
-	service := newTestJudgeService(queue, store, executorFunc(func(ctx context.Context, _ ExecutionRequest) (ExecutionOutcome, error) {
+	service := newTestJudgeService(queue.Worker(), store, executorFunc(func(ctx context.Context, _ ExecutionRequest) (ExecutionOutcome, error) {
 		close(started)
 		select {
 		case response := <-checkContext:
@@ -187,19 +191,18 @@ func TestRunJudgeWorkersDrainsInFlightJob(t *testing.T) {
 	if store.completeCalls != 1 {
 		t.Fatalf("complete calls = %d, want 1", store.completeCalls)
 	}
-	if operations := queue.Operations(); !equalStrings(operations, []string{"finalize:1-0"}) {
-		t.Fatalf("queue operations = %v", operations)
-	}
+	assertSettlement(t, queue, true)
 }
 
 func TestRunJudgeWorkersForceCancelsAfterGrace(t *testing.T) {
 	claimed := testClaimedSubmission()
-	queue := &singleJobQueue{job: bus.JudgeJob{DeliveryID: "1-0", SubmissionID: claimed.SubmissionID}}
+	queue := bus.NewMemory()
+	publishJob(t, queue, claimed.SubmissionID)
 	store := &fakeSubmissionStore{claim: claimResult{Kind: claimAcquired, Claimed: claimed}}
 	started := make(chan struct{})
 	forced := make(chan struct{})
 	var publishCalled atomic.Bool
-	service := newTestJudgeService(queue, store, executorFunc(func(ctx context.Context, _ ExecutionRequest) (ExecutionOutcome, error) {
+	service := newTestJudgeService(queue.Worker(), store, executorFunc(func(ctx context.Context, _ ExecutionRequest) (ExecutionOutcome, error) {
 		close(started)
 		<-ctx.Done()
 		close(forced)
@@ -221,51 +224,10 @@ func TestRunJudgeWorkersForceCancelsAfterGrace(t *testing.T) {
 	if err := receiveJudgeTest(t, done, "force-canceled workers stop"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("runJudgeWorkers error = %v, want context cancellation", err)
 	}
-	if publishCalled.Load() || store.completeCalls != 0 || len(queue.Operations()) != 0 {
-		t.Fatalf("completion calls = %d, queue operations = %v", store.completeCalls, queue.Operations())
+	if publishCalled.Load() || store.completeCalls != 0 {
+		t.Fatalf("completion calls = %d, publish = %v", store.completeCalls, publishCalled.Load())
 	}
-}
-
-type singleJobQueue struct {
-	mu         sync.Mutex
-	job        bus.JudgeJob
-	delivered  bool
-	operations []string
-}
-
-type multiJobQueue struct {
-	mu         sync.Mutex
-	jobs       []bus.JudgeJob
-	deleted    int
-	total      int
-	allDeleted chan struct{}
-}
-
-func newMultiJobQueue(jobs []bus.JudgeJob) *multiJobQueue {
-	return &multiJobQueue{jobs: append([]bus.JudgeJob(nil), jobs...), total: len(jobs), allDeleted: make(chan struct{})}
-}
-
-func (q *multiJobQueue) Read(ctx context.Context, _ string, _ int64, _ time.Duration) ([]bus.JudgeJob, error) {
-	q.mu.Lock()
-	if len(q.jobs) > 0 {
-		job := q.jobs[0]
-		q.jobs = q.jobs[1:]
-		q.mu.Unlock()
-		return []bus.JudgeJob{job}, nil
-	}
-	q.mu.Unlock()
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (q *multiJobQueue) Finalize(context.Context, string) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.deleted++
-	if q.deleted == q.total {
-		close(q.allDeleted)
-	}
-	return nil
+	assertSettlement(t, queue, false)
 }
 
 type concurrentTestStore struct{}
@@ -292,32 +254,6 @@ func (concurrentTestStore) Complete(
 	completed.FailureKind = result.FailureKind
 	completed.TestsPassed = result.TestsPassed
 	return completionResult{Kind: completionApplied, Completed: completed}, nil
-}
-
-func (q *singleJobQueue) Read(ctx context.Context, _ string, _ int64, _ time.Duration) ([]bus.JudgeJob, error) {
-	q.mu.Lock()
-	if !q.delivered {
-		q.delivered = true
-		job := q.job
-		q.mu.Unlock()
-		return []bus.JudgeJob{job}, nil
-	}
-	q.mu.Unlock()
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (q *singleJobQueue) Finalize(_ context.Context, entryID string) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.operations = append(q.operations, "finalize:"+entryID)
-	return nil
-}
-
-func (q *singleJobQueue) Operations() []string {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	return append([]string(nil), q.operations...)
 }
 
 func receiveJudgeTest[T any](t *testing.T, channel <-chan T, operation string) T {

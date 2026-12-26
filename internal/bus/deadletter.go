@@ -32,16 +32,20 @@ type maxDeliveryAdvisory struct {
 
 var errInvalidAdvisory = errors.New("invalid max-delivery advisory")
 
+// OnDeadLetter runs after DLQ persistence and before source deletion. It may
+// be called more than once when a transfer is interrupted.
+type OnDeadLetter func(context.Context, proto.Event) error
+
 // RunDeadLetters transfers exhausted submission jobs until ctx is canceled
 // or an operation fails. The caller gets the error and the persisted advisory
 // stays eligible for retry when the handler is started again.
-func (b *JetStream) RunDeadLetters(ctx context.Context) error {
+func (b *JetStream) RunDeadLetters(ctx context.Context, handle OnDeadLetter) error {
 	for {
 		msg, err := b.next(ctx, b.advisory)
 		if err != nil {
 			return err
 		}
-		if err := b.moveDeadLetter(ctx, msg.Data()); err != nil {
+		if err := b.moveDeadLetter(ctx, msg.Data(), handle); err != nil {
 			if errors.Is(err, errInvalidAdvisory) {
 				if ackErr := msg.DoubleAck(ctx); ackErr != nil {
 					return fmt.Errorf("acknowledge invalid max-delivery advisory: %w", ackErr)
@@ -60,7 +64,7 @@ func (b *JetStream) RunDeadLetters(ctx context.Context) error {
 	}
 }
 
-func (b *JetStream) moveDeadLetter(ctx context.Context, payload []byte) error {
+func (b *JetStream) moveDeadLetter(ctx context.Context, payload []byte, handle OnDeadLetter) error {
 	var advisory maxDeliveryAdvisory
 	if err := json.Unmarshal(payload, &advisory); err != nil {
 		return fmt.Errorf("%w: decode payload: %w", errInvalidAdvisory, err)
@@ -79,6 +83,12 @@ func (b *JetStream) moveDeadLetter(ctx context.Context, payload []byte) error {
 	}
 	if err := b.publishDeadLetter(ctx, advisory, job); err != nil {
 		return err
+	}
+	if handle != nil {
+		event := proto.Event{Name: proto.EventSubmissionCreatedV1, Payload: job.Data, Metadata: readEventHeaders(job.Header)}
+		if err := handle(event.Context(ctx), event); err != nil {
+			return fmt.Errorf("handle exhausted submission %d: %w", advisory.Sequence, err)
+		}
 	}
 	if err := b.jobs.DeleteMsg(ctx, advisory.Sequence); err != nil && !errors.Is(err, jetstream.ErrMsgNotFound) {
 		return fmt.Errorf("delete exhausted submission %d: %w", advisory.Sequence, err)

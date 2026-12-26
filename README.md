@@ -2,7 +2,7 @@
 
 Real-time backend for 1v1 programming duels. Two players enter a FIFO queue, receive the same problem, and race to the first fully correct submission.
 
-**Stack:** Go 1.26.6+, PostgreSQL 16, Redis 7, Docker; Kubernetes and AWS infrastructure via Pulumi (Python).
+**Stack:** Go 1.26.6+, PostgreSQL 16, Redis 7, NATS JetStream, Docker; Kubernetes and AWS infrastructure via Pulumi (Python).
 **Clients:** `duelcli`, a WebSocket test client, and a React browser client maintained separately in [CodeDuel-frontend](https://github.com/nglong14/CodeDuel-frontend).
 
 
@@ -19,7 +19,7 @@ Configuration loads `.env` if present. If you do not already have one, copy the 
 cp .env.example .env
 ```
 
-1. Start PostgreSQL, Redis, migrations, Gateway, Match, Reaper, and the observability services.
+1. Start PostgreSQL, Redis, NATS, migrations, Gateway, Match, Reaper, and the observability services.
 
    ```sh
    make up
@@ -73,7 +73,7 @@ Stop services with `make down-judge` followed by `make down` to preserve databas
 
 For a host-run role, set `CODEDUEL_METRICS_ADDR=127.0.0.1:9464` and choose a distinct port for each additional role. Use `curl http://127.0.0.1:9464/metrics` for a local scrape check. To send telemetry to the Compose backends, set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces` and `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:3100/otlp/v1/logs`. Each setting enables its own signal. The bundled Prometheus targets are the Compose services.
 
-`make up-judge` uses the development telemetry network created by `make up`. For a standalone Judge deployment, use `docker compose -f deploy/docker-compose.judge.yml up -d` with the appropriate data store addresses. Deploy updated Judge, Reaper, and Gateway readers before enabling trace export on Redis message producers in an existing environment. Keep the updated readers running while any traced jobs remain in Redis.
+`make up-judge` uses the development telemetry network created by `make up`. For a standalone Judge deployment, use `docker compose -f deploy/docker-compose.judge.yml up -d` with the appropriate data store addresses. Set `JUDGE_NATS_URL` to a reachable JetStream endpoint for standalone Compose. The local core publishes NATS on loopback only.
 
 ### Run roles directly on the host
 
@@ -95,9 +95,9 @@ The single `codeduel` binary selects a role with `--role=`.
 | Role | Job |
 | --- | --- |
 | `gateway` | REST auth/readiness endpoints, player WebSockets, JWT validation, presence, and event fan-out. |
-| `match` | Pairs the two oldest live players, creates matches, and dispatches durable pending submissions to Redis Streams. |
+| `match` | Pairs the two oldest live players, creates matches, and dispatches durable pending submissions to JetStream. |
 | `judge` | Claims submissions, executes Python, C++, or Java in a sandbox, and persists verdicts and winners. Docker is the local default; a Kubernetes Job executor is also implemented (see deployment caveat below). |
-| `reaper` | Recovers abandoned stream work and expired submission leases, enforces retry limits, and finishes expired matches. |
+| `reaper` | Routes exhausted jobs to the dead-letter stream, recovers expired submission leases, enforces retry limits, and finishes expired matches. |
 | `migrate` | Applies embedded SQL migrations. |
 
 ![CodeDuel architecture](./assets/codeduel-architecture.png)
@@ -108,12 +108,12 @@ Diagram source: [Eraser](https://app.eraser.io/workspace/QuL5MAUh4xotoI8tQm1w?di
 
 1. Players send `join_queue` over WebSocket.
 2. Match creates an active match and sends `match_start` to both players.
-3. Players send `submit_code` with a match ID, request UUID, language, and source. Gateway validates membership and the deadline, stores the submission in PostgreSQL, and attempts immediate dispatch to a Redis Stream. Match periodically dispatches pending submissions if that attempt fails.
+3. Players send `submit_code` with a match ID, request UUID, language, and source. Gateway validates membership and the deadline, stores the submission in PostgreSQL, and attempts immediate dispatch to the JetStream `SUBMISSIONS` work queue. Match periodically dispatches pending submissions if that attempt fails.
 4. Judge claims the submission with a leased attempt token and runs the authoritative code and tests from PostgreSQL.
-5. The first full-pass result to claim an active match atomically establishes its winner. Reaper retries interrupted work up to the configured limit.
+5. The first full-pass result to claim an active match atomically establishes its winner. JetStream redelivers unacknowledged jobs. Reaper resets expired leases or marks the submission failed at the execution attempt limit.
 6. At the deadline, new submissions are rejected. Once pending/running submissions have settled, Reaper compares each player's best completed tests-passed score, awarding the match to the higher score or declaring a draw on equal scores.
 
-PostgreSQL is the source of truth. Redis provides FIFO matchmaking, connection presence, judge queueing through Streams, and best-effort event delivery through Pub/Sub. A player can have only one active match.
+PostgreSQL is the source of truth. Redis provides FIFO matchmaking, connection presence, and best-effort event delivery through Pub/Sub. A player can have only one active match.
 
 Submission retries are idempotent per player/request UUID: resend the same request ID and payload to recover the existing submission ID; reusing it with different content is rejected. Source code is limited to 64 KiB.
 
@@ -158,9 +158,12 @@ The Gateway enforces same-origin browser WebSocket requests by default and close
 
 ## Configuration and safety
 
-See [.env.example](.env.example) for application settings. The host defaults use PostgreSQL at `localhost:5433`, Redis at `localhost:6379`, and Gateway at `:8080`. Environment variables take precedence over `.env`; Compose configures its own internal dependency addresses.
+See [.env.example](.env.example) for application settings. The host defaults use PostgreSQL at `localhost:5433`, Redis at `localhost:6379`, NATS at `localhost:4222`, and Gateway at `:8080`. Environment variables take precedence over `.env`; Compose configures its own internal dependency addresses.
 
 - `APP_ENV` accepts `development`, `test`, or `production`.
+- All application roles in one environment need the same JetStream-enabled `NATS_URL`. Give each environment its own NATS account or server because stream and consumer names are shared. For Pulumi deployments, provide a reachable broker with `pulumi config set --secret nats_url` in the environment stack. The stack does not provision NATS.
+- `SUBMISSION_ACK_WAIT` defaults to two minutes and must exceed `JUDGE_ATTEMPT_LEASE`. It applies when creating the shared Judge consumer. Existing durables keep their limits. Startup checks their actual acknowledgment windows and requires a finite delivery limit. Reaper moves jobs that exhaust the broker delivery limit (five by default) to `SUBMISSION_DLQ` and marks pending or expired submissions as infrastructure failures. See [JetStream operations](internal/bus/README.md).
+- Before switching an existing installation, pause submissions and drain the old Redis judge stream with the old workers. Deploy all four roles together. Match can recover pending PostgreSQL rows, but the new workers cannot replay Redis entries for completed submissions.
 - `REDIS_URL` takes precedence over `REDIS_ADDR`; `redis://` supports credentials/database selection and `rediss://` enables TLS.
 - `AUTH_TOKEN_TTL` defaults to `24h`, and `MATCH_DURATION` to `10m`.
 - `JUDGE_*` controls executor selection, concurrency, images, resource limits, and execution timeouts. `REAPER_*` controls recovery intervals and retry limits.
@@ -229,4 +232,4 @@ CI runs Go lint/build/race-enabled unit tests, builds sandbox images, validates 
 
 ## Current boundaries
 
-No rating system, spectators, or replay yet. The browser client lives in the separate [CodeDuel-frontend](https://github.com/nglong14/CodeDuel-frontend) repository, not under this backend's build or CI. Matchmaking is FIFO, and problem selection currently always picks the oldest problem (the migrations seed Two Sum). Event fan-out uses Redis Pub/Sub without a durable client replay log; judge work uses Redis Streams, not an additional broker. Application-level rate limiting is not implemented, so public exposure needs abuse protection.
+No rating system, spectators, or replay yet. The browser client lives in the separate [CodeDuel-frontend](https://github.com/nglong14/CodeDuel-frontend) repository, not under this backend's build or CI. Matchmaking is FIFO, and problem selection currently always picks the oldest problem (the migrations seed Two Sum). Player notifications use Redis Pub/Sub without a durable client replay log. JetStream retains judge work until acknowledgment or the stream retention limit. Application-level rate limiting is not implemented, so public exposure needs abuse protection.

@@ -180,6 +180,28 @@ func (b *JetStream) provision(ctx context.Context, options JetStreamOptions) err
 	return nil
 }
 
+// ValidateWorkLease checks the live durable, whose settings can predate this process.
+func (b *JetStream) ValidateWorkLease(ctx context.Context, lease time.Duration) error {
+	info, err := b.work.Info(ctx)
+	if err != nil {
+		return fmt.Errorf("read submission consumer configuration: %w", err)
+	}
+	cfg := info.Config
+	if cfg.MaxDeliver <= 0 {
+		return errors.New("submission consumer must have a finite delivery limit")
+	}
+	waits := cfg.BackOff
+	if len(waits) == 0 {
+		waits = []time.Duration{cfg.AckWait}
+	}
+	for _, wait := range waits {
+		if wait <= lease {
+			return fmt.Errorf("submission consumer acknowledgment window %s must exceed judge lease %s", wait, lease)
+		}
+	}
+	return nil
+}
+
 // ConfigureWorkQueue explicitly updates the shared submission durable's
 // delivery limits. It applies a fixed acknowledgment window and preserves the
 // durable's position. A zero option selects the corresponding default.

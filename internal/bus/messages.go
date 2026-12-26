@@ -11,15 +11,6 @@ import (
 	"github.com/nglong14/CodeDuel/internal/proto"
 )
 
-// JudgeJob identifies durable work separately from its opaque delivery handle.
-// Malformed deliveries retain their handle so the consumer can finalize them.
-type JudgeJob struct {
-	DeliveryID   string
-	SubmissionID uuid.UUID
-	DecodeErr    error
-	Trace        propagation.MapCarrier
-}
-
 // Notification carries a logical event and the users who should receive it.
 type Notification struct {
 	Recipients []uuid.UUID

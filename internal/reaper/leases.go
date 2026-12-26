@@ -2,12 +2,15 @@ package reaper
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/nglong14/CodeDuel/internal/bus"
+	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -130,6 +133,45 @@ func (s *service) reclaimLeases(ctx context.Context, conn *pgxpool.Conn) error {
 	telemetry.CountReaperActions(ctx, "lease_poisoned", poisoned)
 	if reset > 0 || len(events) > 0 {
 		s.logger.InfoContext(ctx, "reclaimed expired leases", "reset", reset, "poisoned", poisoned)
+	}
+	return s.publishEvents(ctx, events)
+}
+
+// handleDeadLetter prevents Match from recycling exhausted pending work.
+// A concurrent completion or live claim keeps ownership of its result.
+func (s *service) handleDeadLetter(ctx context.Context, event proto.Event) error {
+	data, err := proto.DecodeSubmissionCreatedV1(event)
+	if err != nil {
+		s.logger.Warn("malformed submission archived in DLQ", "err", err)
+		return nil
+	}
+	var a leaseAction
+	err = s.pool.QueryRow(ctx, `
+		WITH failed AS (
+			UPDATE submissions
+			SET status = 'completed', result = 'failed', failure_kind = 'infrastructure_error',
+			    attempt_token = NULL, lease_until = NULL, finished_at = clock_timestamp()
+			WHERE id = $1 AND (
+				status = 'pending' OR
+				(status = 'running' AND (lease_until IS NULL OR lease_until <= clock_timestamp()))
+			)
+			RETURNING id, request_id, match_id, player_id
+		)
+		SELECT f.id, f.request_id, f.match_id, f.player_id, mp.user_id, jsonb_array_length(p.test_cases)
+		FROM failed f
+		JOIN match_players mp ON mp.match_id = f.match_id AND mp.user_id <> f.player_id
+		JOIN matches m ON m.id = f.match_id
+		JOIN problems p ON p.id = m.problem_id
+	`, data.SubmissionID).Scan(&a.SubmissionID, &a.RequestID, &a.MatchID, &a.PlayerID, &a.OpponentID, &a.TotalTests)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("fail dead-lettered submission: %w", err)
+	}
+	events, err := buildFailedResultEvents(ctx, a.SubmissionID, a.RequestID, a.MatchID, a.PlayerID, [2]uuid.UUID{a.PlayerID, a.OpponentID}, a.TotalTests)
+	if err != nil {
+		return err
 	}
 	return s.publishEvents(ctx, events)
 }

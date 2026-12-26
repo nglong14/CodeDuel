@@ -21,6 +21,7 @@ x-go-runner: &go-runner
     GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     POSTGRES_DSN: postgres://codeduel:codeduel@postgres:5432/codeduel?sslmode=disable
     REDIS_ADDR: redis:6379
+    NATS_URL: nats://nats:4222
   volumes:
     - ../:/src:ro
     - go-mod-cache:/cache/mod
@@ -80,6 +81,7 @@ services:
       retries: 15
     networks:
       - codeduel-core
+      - judge-telemetry
 
   migrate:
     <<: *go-runner
@@ -102,6 +104,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      nats:
+        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     healthcheck:
@@ -122,6 +126,8 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      nats:
+        condition: service_healthy
       migrate:
         condition: service_completed_successfully
     networks:
@@ -135,6 +141,8 @@ services:
       postgres:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      nats:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully

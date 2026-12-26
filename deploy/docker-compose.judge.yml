@@ -12,7 +12,7 @@
 #
 # By default the Judge reaches the core stack through the host-published ports
 # (PostgreSQL 5433, Redis 6379) via host.docker.internal. Override
-# JUDGE_POSTGRES_DSN and JUDGE_REDIS_ADDR to point at a dedicated host.
+# JUDGE_POSTGRES_DSN, JUDGE_REDIS_ADDR and JUDGE_NATS_URL to point at a dedicated host.
 
 name: codeduel-judge
 
@@ -25,6 +25,7 @@ x-judge-runner: &judge-runner
     GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     POSTGRES_DSN: ${JUDGE_POSTGRES_DSN:-postgres://codeduel:codeduel@host.docker.internal:5433/codeduel?sslmode=disable}
     REDIS_ADDR: ${JUDGE_REDIS_ADDR:-host.docker.internal:6379}
+    NATS_URL: ${JUDGE_NATS_URL:-nats://host.docker.internal:4222}
     JUDGE_CONCURRENCY: ${JUDGE_CONCURRENCY:-2}
     JUDGE_PYTHON_IMAGE: ${JUDGE_PYTHON_IMAGE:-codeduel/sandbox-python:3.13}
     JUDGE_CPP_IMAGE: ${JUDGE_CPP_IMAGE:-codeduel/sandbox-cpp:gcc14}

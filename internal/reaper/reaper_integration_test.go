@@ -12,19 +12,17 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/redis/go-redis/v9"
 
 	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/config"
 	"github.com/nglong14/CodeDuel/internal/infrastructure"
 	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/redisx"
-	"github.com/nglong14/CodeDuel/internal/submission"
 )
 
 func TestReaperLeaseReclaimIntegration(t *testing.T) {
 	pool := reaperIntegrationPostgres(t)
-	svc, published := newReaperIntegrationService(t, pool, nil, time.Hour)
+	svc, published := newReaperIntegrationService(t, pool)
 
 	t.Run("expired lease under cap returns to pending", func(t *testing.T) {
 		fixture := reaperIntegrationFixture(t, pool, reaperFixtureOpts{
@@ -102,9 +100,41 @@ func TestReaperLeaseReclaimIntegration(t *testing.T) {
 	})
 }
 
+func TestDeadLetterDispositionIntegration(t *testing.T) {
+	pool := reaperIntegrationPostgres(t)
+	svc, published := newReaperIntegrationService(t, pool)
+	for _, status := range []string{"pending", "running", "completed"} {
+		t.Run(status, func(t *testing.T) {
+			published.reset()
+			fixture := reaperIntegrationFixture(t, pool, reaperFixtureOpts{MatchStatus: "active", Deadline: time.Hour, SubmissionStatus: status, LeaseAge: time.Hour, Result: "pass"})
+			event, err := proto.EncodeSubmissionCreatedV1(t.Context(), proto.SubmissionCreatedV1Data{SubmissionID: fixture.submissionID.String()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := svc.handleDeadLetter(t.Context(), event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if status == "pending" {
+				failed, kind := "failed", "infrastructure_error"
+				assertSubmissionLifecycle(t, pool, fixture.submissionID, "completed", &failed, &kind, 0)
+				if published.count() != 2 {
+					t.Fatalf("published %d events", published.count())
+				}
+			} else {
+				got, _, _ := loadSubmissionLease(t, pool, fixture.submissionID)
+				if got != status || published.count() != 0 {
+					t.Fatalf("unexpected disposition %s, %d events", got, published.count())
+				}
+			}
+		})
+	}
+}
+
 func TestReaperAdvisoryLockSkipsHeldTickIntegration(t *testing.T) {
 	pool := reaperIntegrationPostgres(t)
-	svc, _ := newReaperIntegrationService(t, pool, nil, time.Hour)
+	svc, _ := newReaperIntegrationService(t, pool)
 	ctx := context.Background()
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
@@ -116,7 +146,6 @@ func TestReaperAdvisoryLockSkipsHeldTickIntegration(t *testing.T) {
 		t.Fatalf("hold advisory lock: acquired=%v err=%v", acquired, err)
 	}
 	defer func() { _, _ = conn.Exec(ctx, advisoryUnlockSQL) }()
-
 	fixture := reaperIntegrationFixture(t, pool, reaperFixtureOpts{
 		MatchStatus:      "active",
 		Deadline:         time.Hour,
@@ -133,127 +162,9 @@ func TestReaperAdvisoryLockSkipsHeldTickIntegration(t *testing.T) {
 	}
 }
 
-func TestReaperStreamSweepIntegration(t *testing.T) {
-	pool := reaperIntegrationPostgres(t)
-	rdb := reaperIntegrationRedis(t)
-	ctx := context.Background()
-	queue := redisx.NewJudgeQueue(rdb)
-	if err := queue.EnsureGroup(ctx); err != nil {
-		t.Fatalf("EnsureGroup: %v", err)
-	}
-
-	t.Run("idle pending entry is redispatched and finalized", func(t *testing.T) {
-		flushReaperRedis(t, rdb)
-		if err := queue.EnsureGroup(ctx); err != nil {
-			t.Fatalf("EnsureGroup: %v", err)
-		}
-		svc, _ := newReaperIntegrationService(t, pool, rdb, 0)
-		fixture := reaperIntegrationFixture(t, pool, reaperFixtureOpts{
-			MatchStatus:      "active",
-			Deadline:         time.Hour,
-			SubmissionStatus: "pending",
-		})
-		if _, err := queue.Enqueue(ctx, fixture.submissionID); err != nil {
-			t.Fatalf("Enqueue: %v", err)
-		}
-		jobs, err := queue.Read(ctx, "abandoned-judge", 1, time.Second)
-		if err != nil || len(jobs) != 1 {
-			t.Fatalf("Read abandoned = %#v, %v", jobs, err)
-		}
-		if err := svc.tick(ctx); err != nil {
-			t.Fatalf("tick: %v", err)
-		}
-		pending, err := rdb.XPending(ctx, redisx.JudgeJobsKey, redisx.JudgeConsumerGroup).Result()
-		if err != nil {
-			t.Fatalf("XPENDING: %v", err)
-		}
-		if pending.Count != 0 {
-			t.Fatalf("pending count = %d, want 0", pending.Count)
-		}
-		replacement, err := queue.Read(ctx, "live-judge", 1, time.Second)
-		if err != nil || len(replacement) != 1 || replacement[0].SubmissionID != fixture.submissionID {
-			t.Fatalf("replacement = %#v, %v", replacement, err)
-		}
-		if replacement[0].DeliveryID == jobs[0].DeliveryID {
-			t.Fatal("replacement reused the abandoned entry ID")
-		}
-	})
-
-	t.Run("fresh pending entry is left alone", func(t *testing.T) {
-		flushReaperRedis(t, rdb)
-		if err := queue.EnsureGroup(ctx); err != nil {
-			t.Fatalf("EnsureGroup: %v", err)
-		}
-		svc, _ := newReaperIntegrationService(t, pool, rdb, time.Hour)
-		fixture := reaperIntegrationFixture(t, pool, reaperFixtureOpts{
-			MatchStatus:      "active",
-			Deadline:         time.Hour,
-			SubmissionStatus: "pending",
-		})
-		if _, err := queue.Enqueue(ctx, fixture.submissionID); err != nil {
-			t.Fatalf("Enqueue: %v", err)
-		}
-		jobs, err := queue.Read(ctx, "fresh-judge", 1, time.Second)
-		if err != nil || len(jobs) != 1 {
-			t.Fatalf("Read fresh = %#v, %v", jobs, err)
-		}
-		if err := svc.tick(ctx); err != nil {
-			t.Fatalf("tick: %v", err)
-		}
-		pending, err := rdb.XPending(ctx, redisx.JudgeJobsKey, redisx.JudgeConsumerGroup).Result()
-		if err != nil {
-			t.Fatalf("XPENDING: %v", err)
-		}
-		if pending.Count != 1 {
-			t.Fatalf("pending count = %d, want 1 for fresh entry", pending.Count)
-		}
-		if rdb.XLen(ctx, redisx.JudgeJobsKey).Val() != 1 {
-			t.Fatalf("stream length = %d, want 1", rdb.XLen(ctx, redisx.JudgeJobsKey).Val())
-		}
-	})
-
-	t.Run("recovery advances past live entries between ticks", func(t *testing.T) {
-		flushReaperRedis(t, rdb)
-		if err := queue.EnsureGroup(ctx); err != nil {
-			t.Fatal(err)
-		}
-		svc, _ := newReaperIntegrationService(t, pool, rdb, 0)
-		svc.cfg.BatchSize = 1
-		live := reaperIntegrationFixture(t, pool, reaperFixtureOpts{
-			MatchStatus: "active", Deadline: time.Hour, SubmissionStatus: "running",
-			Attempts: 1, LeaseAge: time.Hour,
-		})
-		abandoned := reaperIntegrationFixture(t, pool, reaperFixtureOpts{
-			MatchStatus: "active", Deadline: time.Hour, SubmissionStatus: "pending",
-		})
-		for _, id := range []uuid.UUID{live.submissionID, abandoned.submissionID} {
-			if _, err := queue.Enqueue(ctx, id); err != nil {
-				t.Fatal(err)
-			}
-		}
-		jobs, err := queue.Read(ctx, "abandoned-judge", 2, time.Second)
-		if err != nil || len(jobs) != 2 {
-			t.Fatalf("Read = %#v, %v", jobs, err)
-		}
-		for range 2 {
-			if err := svc.tick(ctx); err != nil {
-				t.Fatal(err)
-			}
-		}
-		pending, err := rdb.XPending(ctx, redisx.JudgeJobsKey, redisx.JudgeConsumerGroup).Result()
-		if err != nil || pending.Count != 1 {
-			t.Fatalf("pending = %#v, %v; want only the live entry", pending, err)
-		}
-		replacement, err := queue.Read(ctx, "live-judge", 1, time.Second)
-		if err != nil || len(replacement) != 1 || replacement[0].SubmissionID != abandoned.submissionID {
-			t.Fatalf("replacement = %#v, %v", replacement, err)
-		}
-	})
-}
-
 func TestReaperMatchFinalizationIntegration(t *testing.T) {
 	pool := reaperIntegrationPostgres(t)
-	svc, published := newReaperIntegrationService(t, pool, nil, time.Hour)
+	svc, published := newReaperIntegrationService(t, pool)
 	ctx := context.Background()
 
 	t.Run("pending work defers deadline finalization", func(t *testing.T) {
@@ -451,34 +362,17 @@ func (p *recordingPublisher) snapshot() []recordedPublish {
 func newReaperIntegrationService(
 	t *testing.T,
 	pool *pgxpool.Pool,
-	rdb *redis.Client,
-	minIdle time.Duration,
 ) (*service, *recordingPublisher) {
 	t.Helper()
-	if rdb == nil {
-		rdb = reaperIntegrationRedis(t)
-	}
-	queue := redisx.NewJudgeQueue(rdb)
-	if err := queue.EnsureGroup(context.Background()); err != nil {
-		t.Fatalf("EnsureGroup: %v", err)
-	}
-	dispatcher, err := submission.NewDispatcher(pool, queue, time.Minute, submission.DefaultDispatchBatchSize)
-	if err != nil {
-		t.Fatalf("NewDispatcher: %v", err)
-	}
 	published := &recordingPublisher{}
 	svc, err := newService(
 		slog.New(slog.DiscardHandler),
 		pool,
-		queue,
-		dispatcher,
 		published.publish,
-		"reaper-test-"+uuid.NewString(),
 		config.ReaperConfig{
-			Interval:      10 * time.Millisecond,
-			MaxAttempts:   3,
-			StreamMinIdle: minIdle,
-			BatchSize:     32,
+			Interval:    10 * time.Millisecond,
+			MaxAttempts: 3,
+			BatchSize:   32,
 		},
 	)
 	if err != nil {
@@ -698,33 +592,4 @@ func reaperIntegrationPostgres(t *testing.T) *pgxpool.Pool {
 		t.Fatalf("connect to test database: %v", err)
 	}
 	return pool
-}
-
-func reaperIntegrationRedis(t *testing.T) *redis.Client {
-	t.Helper()
-	if os.Getenv("CODEDUEL_INTEGRATION") != "1" {
-		t.Skip("set CODEDUEL_INTEGRATION=1 to run integration tests")
-	}
-	addr := os.Getenv("REDIS_TEST_ADDR")
-	if addr == "" {
-		addr = "localhost:6379"
-	}
-	// Isolated from redisx (15), match (14), submission (13), and judge (12).
-	rdb := redis.NewClient(&redis.Options{Addr: addr, DB: 11})
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		_ = rdb.Close()
-		t.Fatalf("connect to integration Redis: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = rdb.FlushDB(context.Background()).Err()
-		_ = rdb.Close()
-	})
-	return rdb
-}
-
-func flushReaperRedis(t *testing.T, rdb *redis.Client) {
-	t.Helper()
-	if err := rdb.FlushDB(context.Background()).Err(); err != nil {
-		t.Fatalf("FlushDB: %v", err)
-	}
 }

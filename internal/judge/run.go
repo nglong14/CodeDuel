@@ -47,10 +47,6 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 			deps.Logger.Error("close sandbox executor", "err", err)
 		}
 	}()
-	queue := redisx.NewJudgeQueue(deps.Redis)
-	if err := queue.EnsureGroup(ctx); err != nil {
-		return fmt.Errorf("initialize judge queue: %w", err)
-	}
 	store, err := newPostgresStore(deps.Postgres)
 	if err != nil {
 		return err
@@ -60,7 +56,7 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 	for index := range workers {
 		workers[index], err = newJudgeService(
 			deps.Logger,
-			queue,
+			deps.Bus.Worker(),
 			store,
 			executor,
 			redisx.PublishNotification(deps.Redis),

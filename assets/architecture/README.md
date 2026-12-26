@@ -13,12 +13,12 @@ The current diagram describes repository commit `f5acf51`, including local execu
 
 - [Project README](../../README.md), particularly “What runs,” “How a duel works,” telemetry, deployment limitations, and current boundaries.
 - [Gateway](../../internal/gateway/run.go), [match creation](../../internal/match/create.go), [submission admission](../../internal/submission/service.go), and [pending dispatch](../../internal/submission/dispatch.go).
-- [Redis keys](../../internal/redisx/keys.go), [judge work queue](../../internal/redisx/judge_queue.go), [judge worker](../../internal/judge/service.go), [durable judge state](../../internal/judge/store.go), and [recovery](../../internal/reaper/service.go).
+- [Redis keys](../../internal/redisx/keys.go), [judge work queue](../../internal/bus/jetstream.go), [judge worker](../../internal/judge/service.go), [durable judge state](../../internal/judge/store.go), and [recovery](../../internal/reaper/service.go).
 - [Versioned event contracts](../../internal/proto/events.go), [telemetry](../../internal/app/telemetry.go), [Compose](../../deploy/docker-compose.yml), [Kubernetes manifests](../../deploy/k8s/base), and the [infrastructure runbook](../../infra/README.md).
 
 The proposed diagram follows [CodeDuel: microservices, NATS JetStream, Terraform, problem pipeline](https://app.notion.com/p/CodeDuel-microservices-NATS-JetStream-Terraform-problem-pipeline-42b0df90dde0816e9d67c40d7621b3f2), last edited December 3, 2026. It presents the intended target across the proposal’s phases, rather than a rollout sequence or a claim of implementation.
 
-The proposal’s context predates the repository’s telemetry and versioned event contracts. Those foundations appear in the current diagram as implemented. Redis Streams and Pub/Sub, the shared database access pattern, Pulumi, and oldest-problem selection remain current; NATS, the service split, automated problem pipeline, ratings, and Terraform remain proposed.
+The proposal’s context predates the repository’s telemetry and versioned event contracts. Those foundations appear in the current diagram as implemented. Since that snapshot, judge work has moved from Redis Streams to NATS JetStream. Player notifications still use Redis Pub/Sub. The service split, automated problem pipeline, ratings, and Terraform remain proposed.
 
 ## Reading the proposed diagram
 

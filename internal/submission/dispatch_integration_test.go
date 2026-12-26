@@ -3,23 +3,22 @@ package submission
 import (
 	"context"
 	"errors"
-	"os"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/redis/go-redis/v9"
 
-	"github.com/nglong14/CodeDuel/internal/redisx"
+	"github.com/nglong14/CodeDuel/internal/bus"
+	"github.com/nglong14/CodeDuel/internal/proto"
 )
 
 func TestImmediateDispatchIntegration(t *testing.T) {
 	pool := integrationPostgres(t)
-	rdb := integrationDispatchRedis(t)
+	queue := bus.NewMemory()
 	ctx := context.Background()
 	matchID := createMatch(t, pool, "active", time.Hour, integrationPlayerOne)
-	dispatcher, err := NewDispatcher(pool, redisx.NewJudgeQueue(rdb), time.Minute, DefaultDispatchBatchSize)
+	dispatcher, err := NewDispatcher(pool, queue, time.Minute, DefaultDispatchBatchSize)
 	if err != nil {
 		t.Fatalf("NewDispatcher: %v", err)
 	}
@@ -29,21 +28,19 @@ func TestImmediateDispatchIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Accept: %v", err)
 	}
-	if got := rdb.XLen(ctx, redisx.JudgeJobsKey).Val(); got != 1 {
-		t.Fatalf("stream length = %d, want 1", got)
-	}
+	assertDispatched(t, queue, id)
 	var enqueuedAt *time.Time
 	if err := pool.QueryRow(ctx, `SELECT last_enqueued_at FROM submissions WHERE id = $1`, id).Scan(&enqueuedAt); err != nil {
 		t.Fatalf("query submission: %v", err)
 	}
 	if enqueuedAt == nil {
-		t.Fatal("last_enqueued_at is NULL after successful XADD")
+		t.Fatal("last_enqueued_at is NULL after successful publish")
 	}
 }
 
-func TestDispatchRecoveryAfterRedisFailureIntegration(t *testing.T) {
+func TestDispatchRecoveryAfterBrokerFailureIntegration(t *testing.T) {
 	pool := integrationPostgres(t)
-	rdb := integrationDispatchRedis(t)
+	queue := bus.NewMemory()
 	ctx := context.Background()
 	matchID := createMatch(t, pool, "active", time.Hour, integrationPlayerOne)
 	failing, err := NewDispatcher(pool, failingJobQueue{}, time.Minute, DefaultDispatchBatchSize)
@@ -54,17 +51,17 @@ func TestDispatchRecoveryAfterRedisFailureIntegration(t *testing.T) {
 
 	id, err := service.Accept(ctx, dispatchRequest(matchID))
 	if err != nil {
-		t.Fatalf("Accept during Redis failure: %v", err)
+		t.Fatalf("Accept during Broker failure: %v", err)
 	}
 	var enqueuedAt *time.Time
 	if err := pool.QueryRow(ctx, `SELECT last_enqueued_at FROM submissions WHERE id = $1`, id).Scan(&enqueuedAt); err != nil {
 		t.Fatalf("query durable submission: %v", err)
 	}
 	if enqueuedAt != nil {
-		t.Fatal("last_enqueued_at was set despite failed XADD")
+		t.Fatal("last_enqueued_at was set despite failed publish")
 	}
 
-	recovered, err := NewDispatcher(pool, redisx.NewJudgeQueue(rdb), time.Minute, DefaultDispatchBatchSize)
+	recovered, err := NewDispatcher(pool, queue, time.Minute, DefaultDispatchBatchSize)
 	if err != nil {
 		t.Fatalf("NewDispatcher recovered: %v", err)
 	}
@@ -72,14 +69,15 @@ func TestDispatchRecoveryAfterRedisFailureIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DispatchPending: %v", err)
 	}
-	if count != 1 || rdb.XLen(ctx, redisx.JudgeJobsKey).Val() != 1 {
-		t.Fatalf("recovery dispatched %d jobs, stream length %d", count, rdb.XLen(ctx, redisx.JudgeJobsKey).Val())
+	if count != 1 {
+		t.Fatalf("recovered %d jobs", count)
 	}
+	assertDispatched(t, queue, id)
 }
 
 func TestDispatchPendingConcurrentAndDuplicateIntegration(t *testing.T) {
 	pool := integrationPostgres(t)
-	rdb := integrationDispatchRedis(t)
+	queue := bus.NewMemory()
 	ctx := context.Background()
 	matchID := createMatch(t, pool, "active", time.Hour, integrationPlayerOne)
 	service := NewService(pool)
@@ -91,7 +89,7 @@ func TestDispatchPendingConcurrentAndDuplicateIntegration(t *testing.T) {
 		}
 		ids = append(ids, id)
 	}
-	dispatcher, err := NewDispatcher(pool, redisx.NewJudgeQueue(rdb), time.Hour, DefaultDispatchBatchSize)
+	dispatcher, err := NewDispatcher(pool, queue, time.Hour, DefaultDispatchBatchSize)
 	if err != nil {
 		t.Fatalf("NewDispatcher: %v", err)
 	}
@@ -113,10 +111,7 @@ func TestDispatchPendingConcurrentAndDuplicateIntegration(t *testing.T) {
 			t.Fatalf("concurrent DispatchPending: %v", err)
 		}
 	}
-	if got := rdb.XLen(ctx, redisx.JudgeJobsKey).Val(); got != 2 {
-		t.Fatalf("stream length after concurrent dispatch = %d, want 2", got)
-	}
-
+	assertDispatched(t, queue, ids...)
 	if _, err := pool.Exec(ctx, `UPDATE submissions SET last_enqueued_at = now() - interval '2 hours' WHERE id = $1`, ids[0]); err != nil {
 		t.Fatalf("make dispatch stale: %v", err)
 	}
@@ -124,15 +119,21 @@ func TestDispatchPendingConcurrentAndDuplicateIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DispatchPending stale row: %v", err)
 	}
-	if count != 1 || rdb.XLen(ctx, redisx.JudgeJobsKey).Val() != 3 {
-		t.Fatalf("duplicate dispatch count = %d, stream length = %d", count, rdb.XLen(ctx, redisx.JudgeJobsKey).Val())
+	if count != 1 {
+		t.Fatalf("stale count = %d", count)
 	}
+	// A stale scan within the deduplication window must not reinsert the job.
+	marker := uuid.New()
+	if err := dispatcher.publish(ctx, marker); err != nil {
+		t.Fatal(err)
+	}
+	assertDispatched(t, queue, marker)
 }
 
 type failingJobQueue struct{}
 
-func (failingJobQueue) Enqueue(context.Context, uuid.UUID) (string, error) {
-	return "", errors.New("Redis unavailable")
+func (failingJobQueue) Publish(context.Context, string, proto.Event) error {
+	return errors.New("broker unavailable")
 }
 
 func dispatchRequest(matchID uuid.UUID) Request {
@@ -145,27 +146,26 @@ func dispatchRequest(matchID uuid.UUID) Request {
 	}
 }
 
-func integrationDispatchRedis(t *testing.T) *redis.Client {
+func assertDispatched(t *testing.T, queue *bus.Memory, ids ...uuid.UUID) {
 	t.Helper()
-	if os.Getenv("CODEDUEL_INTEGRATION") != "1" {
-		t.Skip("set CODEDUEL_INTEGRATION=1 to run integration tests")
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	expected := map[string]bool{}
+	for _, id := range ids {
+		expected[id.String()] = true
 	}
-	addr := os.Getenv("REDIS_TEST_ADDR")
-	if addr == "" {
-		addr = "localhost:6379"
+	for range ids {
+		job, err := queue.Worker().Receive(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := proto.DecodeSubmissionCreatedV1(job.Event)
+		if err != nil || !expected[data.SubmissionID] || job.Event.EventID() != data.SubmissionID {
+			t.Fatalf("unexpected submission %+v: %v", data, err)
+		}
+		delete(expected, data.SubmissionID)
+		if err := job.Ack(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: addr, DB: 13})
-	if err := rdb.Ping(context.Background()).Err(); err != nil {
-		_ = rdb.Close()
-		t.Fatalf("connect to integration Redis: %v", err)
-	}
-	if err := rdb.FlushDB(context.Background()).Err(); err != nil {
-		_ = rdb.Close()
-		t.Fatalf("flush integration Redis: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = rdb.FlushDB(context.Background()).Err()
-		_ = rdb.Close()
-	})
-	return rdb
 }

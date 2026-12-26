@@ -4,7 +4,7 @@ Orchestrates provisioning of:
 - Scoped PostgreSQL role, credentials, and connection DSN.
 - Logical Redis URL for the environment.
 - Kubernetes Namespace (enforcing Pod Security Standards 'restricted').
-- Kubernetes Secret 'codeduel-secrets' (JWT_SECRET, POSTGRES_DSN, REDIS_URL).
+- Kubernetes Secret 'codeduel-secrets' (JWT_SECRET, POSTGRES_DSN, REDIS_URL, NATS_URL).
 - CloudWatch Log Group for the environment (written by the shared stack's
   Fluent Bit DaemonSet).
 """
@@ -60,6 +60,7 @@ k8s_res = configure_k8s_secrets(
     cluster_ca_data=shared_outputs.eks_cluster_ca_data,
     postgres_dsn=db_res.postgres_dsn,
     redis_url=redis_url,
+    nats_url=config.require_secret("nats_url"),
 )
 
 # 6. Execute in-cluster Database & User Bootstrap Job (on app nodes)

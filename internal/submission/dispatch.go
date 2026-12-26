@@ -8,6 +8,13 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/nglong14/CodeDuel/internal/bus"
+	"github.com/nglong14/CodeDuel/internal/proto"
+	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
 const DefaultDispatchBatchSize = 32
@@ -16,19 +23,15 @@ type immediateDispatcher interface {
 	Dispatch(context.Context, uuid.UUID) error
 }
 
-type JobEnqueuer interface {
-	Enqueue(context.Context, uuid.UUID) (string, error)
-}
-
 // Dispatcher bridges durable pending submissions to the judge work queue.
 type Dispatcher struct {
 	db         *pgxpool.Pool
-	queue      JobEnqueuer
+	queue      bus.Publisher
 	staleAfter time.Duration
 	batchSize  int
 }
 
-func NewDispatcher(db *pgxpool.Pool, queue JobEnqueuer, staleAfter time.Duration, batchSize int) (*Dispatcher, error) {
+func NewDispatcher(db *pgxpool.Pool, queue bus.Publisher, staleAfter time.Duration, batchSize int) (*Dispatcher, error) {
 	if db == nil || queue == nil {
 		return nil, errors.New("initialize submission dispatcher: missing dependency")
 	}
@@ -41,6 +44,22 @@ func NewDispatcher(db *pgxpool.Pool, queue JobEnqueuer, staleAfter time.Duration
 	return &Dispatcher{db: db, queue: queue, staleAfter: staleAfter, batchSize: batchSize}, nil
 }
 
+func (d *Dispatcher) publish(ctx context.Context, id uuid.UUID) error {
+	ctx, span := telemetry.Tracer.Start(ctx, "submission.enqueue",
+		trace.WithSpanKind(trace.SpanKindProducer),
+		trace.WithAttributes(attribute.String("submission.id", id.String())))
+	defer span.End()
+	event, err := proto.EncodeSubmissionCreatedV1(ctx, proto.SubmissionCreatedV1Data{SubmissionID: id.String()})
+	if err != nil {
+		return err
+	}
+	if err := d.queue.Publish(ctx, event.Name, event); err != nil {
+		span.SetStatus(codes.Error, "enqueue failed")
+		return err
+	}
+	return nil
+}
+
 // Dispatch immediately enqueues one durable submission and marks it only after the queue accepts it.
 func (d *Dispatcher) Dispatch(ctx context.Context, submissionID uuid.UUID) error {
 	if d == nil || d.db == nil || d.queue == nil {
@@ -49,7 +68,7 @@ func (d *Dispatcher) Dispatch(ctx context.Context, submissionID uuid.UUID) error
 	if submissionID == uuid.Nil {
 		return errors.New("dispatch submission: missing submission ID")
 	}
-	if _, err := d.queue.Enqueue(ctx, submissionID); err != nil {
+	if err := d.publish(ctx, submissionID); err != nil {
 		return fmt.Errorf("dispatch submission: enqueue judge job: %w", err)
 	}
 	if _, err := d.db.Exec(ctx, `
@@ -105,7 +124,7 @@ func (d *Dispatcher) DispatchPending(ctx context.Context) (int, error) {
 	rows.Close()
 
 	for _, id := range ids {
-		if _, err := d.queue.Enqueue(ctx, id); err != nil {
+		if err := d.publish(ctx, id); err != nil {
 			return 0, fmt.Errorf("dispatch pending submissions: enqueue judge job: %w", err)
 		}
 		if _, err := tx.Exec(ctx, `
