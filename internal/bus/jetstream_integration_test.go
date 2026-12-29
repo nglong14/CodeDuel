@@ -228,7 +228,7 @@ func TestJetStreamDeadLetters(t *testing.T) {
 	if _, err := b.js.UpdateStream(ctx, rejecting); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RunDeadLetters(ctx, nil); err == nil || !strings.Contains(err.Error(), "publish dead letter") {
+	if err := b.moveDeadLetter(ctx, raw.Data, nil); err == nil || !strings.Contains(err.Error(), "publish dead letter") {
 		t.Fatalf("expected the handler to surface failed DLQ publish, got %v", err)
 	}
 	_, err = b.jobs.GetMsg(ctx, advisory.Sequence)
@@ -240,7 +240,7 @@ func TestJetStreamDeadLetters(t *testing.T) {
 	}
 	// Failure after DLQ persistence must leave the advisory and source retryable.
 	failed := errors.New("database offline")
-	if err := b.RunDeadLetters(ctx, func(context.Context, proto.Event) error { return failed }); !errors.Is(err, failed) {
+	if err := b.moveDeadLetter(ctx, raw.Data, func(context.Context, proto.Event) error { return failed }); !errors.Is(err, failed) {
 		t.Fatalf("callback failure: %v", err)
 	}
 	if _, err := b.jobs.GetMsg(ctx, advisory.Sequence); err != nil {
@@ -276,7 +276,7 @@ func TestJetStreamDeadLetters(t *testing.T) {
 	if _, err := b.jobs.GetMsg(ctx, advisory.Sequence); !errors.Is(err, jetstream.ErrMsgNotFound) {
 		t.Fatalf("dead-lettered submission was not deleted: %v", err)
 	}
-	if handled.EventID() != work.EventID() || !bytes.Equal(handled.Payload, work.Payload) {
+	if handled.Metadata[HeaderSourceSequence] != strconv.FormatUint(advisory.Sequence, 10) || handled.EventID() != work.EventID() || !bytes.Equal(handled.Payload, work.Payload) {
 		t.Fatalf("unexpected exhausted event: %+v", handled)
 	}
 	info, err := dlq.Info(ctx)
@@ -304,5 +304,58 @@ func TestJetStreamDeadLetters(t *testing.T) {
 		if got := headerValue(deadLetter.Header, key); got != want {
 			t.Errorf("dead-letter header %s = %q, want %q", key, got, want)
 		}
+	}
+}
+
+func TestJetStreamPoisonJobDoesNotBlockDeadLetters(t *testing.T) {
+	b, _ := jetStreamIntegration(t, JetStreamOptions{WorkAckWait: time.Minute, WorkMaxDeliver: 2})
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	bad, good := submissionEvent(t), submissionEvent(t)
+	bad.Payload = []byte("invalid")
+	worker := b.Worker()
+	for _, event := range []proto.Event{bad, good} {
+		publishEvent(t, b, event)
+		for want := uint64(1); want <= 2; want++ {
+			delivery := receive(t, worker)
+			if delivery.Attempt != want || delivery.Event.EventID() != event.EventID() {
+				t.Fatalf("delivery = %+v", delivery)
+			}
+			if err := delivery.Retry(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	assertEmpty(t, worker)
+	calls := make(chan string, 10)
+	done := make(chan error, 1)
+	go func() {
+		done <- b.RunDeadLetters(ctx, func(_ context.Context, event proto.Event) error {
+			select {
+			case calls <- event.EventID():
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if event.EventID() == bad.EventID() {
+				return errors.New("persistent failure")
+			}
+			return nil
+		})
+	}()
+	for _, want := range []string{bad.EventID(), good.EventID(), bad.EventID()} {
+		select {
+		case got := <-calls:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case err := <-done:
+			t.Fatalf("handler stopped early: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for retry")
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }

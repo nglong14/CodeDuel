@@ -26,14 +26,28 @@ above the processing and cleanup time. PostgreSQL counts judge attempts
 independently of broker deliveries. Event and advisory consumers allow unlimited
 deliveries with a 30-second acknowledgment window.
 
-Run `RunDeadLetters` to transfer exhausted jobs. The handler reads persisted
-advisories, publishes the original payload and diagnostic headers to the DLQ,
-then invokes Reaper before deleting the source and acknowledging the advisory.
-Reaper marks unclaimed or expired work failed in PostgreSQL, preserving live
-claims and completed results. Malformed payloads stay in the DLQ for inspection. The source stream and
-sequence form the DLQ publish ID, so a retry within the deduplication window
-reuses the same record. A publish or callback failure leaves the source intact and the
-advisory eligible for redelivery. `RunDeadLetters` returns failures to its caller.
+Judge requests immediate redelivery for malformed submissions. For a live
+lease it waits until lease expiry plus one Reaper interval. For an expired
+lease it waits one interval. Each retry consumes a broker delivery attempt.
+
+`RunDeadLetters` publishes the exhausted payload and diagnostic headers to
+the DLQ, invokes Reaper, deletes the source and acknowledges the advisory.
+Failed transfers are delayed while the consumer processes other advisories.
+The source stream and sequence form the DLQ publish ID so retries within
+the deduplication window reuse the same record.
+
+Dispatch records the stream sequence and execution attempt in PostgreSQL.
+A duplicate publish returns the same sequence and preserves the original
+attempt. Reaper checks both under a row lock before failing pending or expired
+work. Stale advisories, live claims and completed results are left alone.
+Malformed payloads stay in the DLQ for inspection.
+
+Reaper commits infrastructure failures together with one `judge_failure_outbox`
+row per player. Every tick retries due notifications and removes successful
+ones individually. A crash after Redis accepts a publish but before the row
+is removed can repeat the same stable event ID. Redis Pub/Sub still provides
+best-effort delivery to connected clients.
+
 [NATS guidance on max-delivery advisories](https://docs.nats.io/learn/monitoring/advisories-and-events)
 
 `Memory` implements the same publish, subscribe, receive, and settlement contracts.

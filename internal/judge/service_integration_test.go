@@ -48,7 +48,7 @@ func TestJudgeServiceIntegration(t *testing.T) {
 				return nil
 			},
 			"integration-consumer",
-			time.Minute,
+			time.Minute, time.Second,
 			testLimits(),
 		)
 		if err != nil {
@@ -106,7 +106,7 @@ func TestJudgeServiceIntegration(t *testing.T) {
 				return nil
 			},
 			"integration-consumer",
-			time.Minute,
+			time.Minute, time.Second,
 			testLimits(),
 		)
 		if err != nil {
@@ -173,7 +173,7 @@ func TestJudgeServiceIntegration(t *testing.T) {
 		newService := func(consumer string) *judgeService {
 			service, err := newJudgeService(
 				slog.New(slog.DiscardHandler), queue.Worker(), store, executor, publish,
-				consumer, time.Minute, testLimits(),
+				consumer, time.Minute, time.Second, testLimits(),
 			)
 			if err != nil {
 				t.Fatalf("newJudgeService %q: %v", consumer, err)
@@ -259,7 +259,7 @@ func TestJudgeServiceIntegration(t *testing.T) {
 				return publishErr
 			},
 			"publication-failure-consumer",
-			time.Minute,
+			time.Minute, time.Second,
 			testLimits(),
 		)
 		if err != nil {

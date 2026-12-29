@@ -2,6 +2,7 @@ package reaper
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/url"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/nglong14/CodeDuel/internal/infrastructure"
 	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/redisx"
+	"github.com/nglong14/CodeDuel/internal/submission"
 )
 
 func TestReaperLeaseReclaimIntegration(t *testing.T) {
@@ -100,36 +102,165 @@ func TestReaperLeaseReclaimIntegration(t *testing.T) {
 	})
 }
 
+func dispatchedFixture(t *testing.T, pool *pgxpool.Pool) (reaperIntegrationFixtureState, proto.Event, *submission.Dispatcher, *bus.Memory) {
+	t.Helper()
+	fixture := reaperIntegrationFixture(t, pool, reaperFixtureOpts{MatchStatus: "active", Deadline: time.Hour})
+	queue := bus.NewMemory()
+	dispatcher, err := submission.NewDispatcher(pool, queue, time.Minute, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.Dispatch(t.Context(), fixture.submissionID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	first, err := queue.Worker().Receive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Event.Metadata[bus.HeaderSourceSequence] = "1"
+	return fixture, first.Event, dispatcher, queue
+}
+
 func TestDeadLetterDispositionIntegration(t *testing.T) {
 	pool := reaperIntegrationPostgres(t)
 	svc, published := newReaperIntegrationService(t, pool)
-	for _, status := range []string{"pending", "running", "completed"} {
-		t.Run(status, func(t *testing.T) {
+	ctx := t.Context()
+	for _, tc := range []struct {
+		name, status string
+		lease        time.Duration
+		fail         bool
+	}{
+		{"pending", "pending", 0, true},
+		{"live", "running", time.Hour, false},
+		{"completed", "completed", 0, false},
+		{"expired", "running", -time.Second, true},
+		{"missing lease", "running", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			published.reset()
-			fixture := reaperIntegrationFixture(t, pool, reaperFixtureOpts{MatchStatus: "active", Deadline: time.Hour, SubmissionStatus: status, LeaseAge: time.Hour, Result: "pass"})
-			event, err := proto.EncodeSubmissionCreatedV1(t.Context(), proto.SubmissionCreatedV1Data{SubmissionID: fixture.submissionID.String()})
-			if err != nil {
-				t.Fatal(err)
+			f, event, _, _ := dispatchedFixture(t, pool)
+			attempts := 0
+			if tc.status == "running" {
+				attempts = 1
 			}
-			for range 2 {
-				if err := svc.handleDeadLetter(t.Context(), event); err != nil {
+			applySubmissionState(t, pool, f.submissionID, reaperFixtureOpts{SubmissionStatus: tc.status, Attempts: attempts, LeaseAge: tc.lease, Result: "pass"})
+			if tc.name == "missing lease" {
+				if _, err := pool.Exec(ctx, "UPDATE submissions SET lease_until = NULL WHERE id = $1", f.submissionID); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if status == "pending" {
+			for range 2 {
+				if err := svc.handleDeadLetter(ctx, event); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := svc.tick(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if tc.fail {
 				failed, kind := "failed", "infrastructure_error"
-				assertSubmissionLifecycle(t, pool, fixture.submissionID, "completed", &failed, &kind, 0)
+				assertSubmissionLifecycle(t, pool, f.submissionID, "completed", &failed, &kind, attempts)
 				if published.count() != 2 {
 					t.Fatalf("published %d events", published.count())
 				}
 			} else {
-				got, _, _ := loadSubmissionLease(t, pool, fixture.submissionID)
-				if got != status || published.count() != 0 {
+				got, _, _ := loadSubmissionLease(t, pool, f.submissionID)
+				if got != tc.status || published.count() != 0 {
 					t.Fatalf("unexpected disposition %s, %d events", got, published.count())
 				}
 			}
 		})
 	}
+}
+
+func TestDeadLetterNotificationRecoveryIntegration(t *testing.T) {
+	pool := reaperIntegrationPostgres(t)
+	svc, _ := newReaperIntegrationService(t, pool)
+	ctx := t.Context()
+	f, event, _, _ := dispatchedFixture(t, pool)
+	if err := svc.handleDeadLetter(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	// Restart after the database commit, then fail one of the two publications.
+	restarted, published := newReaperIntegrationService(t, pool)
+	restarted.cfg.Interval = time.Hour
+	restarted.publish = func(ctx context.Context, n bus.Notification) error {
+		if n.Recipients[0] == f.players[1] {
+			return errors.New("redis unavailable")
+		}
+		return published.publish(ctx, n)
+	}
+	if err := restarted.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if published.count() != 1 {
+		t.Fatalf("first tick published %d events", published.count())
+	}
+	if err := restarted.handleDeadLetter(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	restarted.publish = published.publish
+	if _, err := pool.Exec(ctx, "UPDATE judge_failure_outbox SET next_attempt_at = now()"); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := restarted.tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := published.snapshot()
+	if len(got) != 2 || got[0].channel != redisx.UserChannel(f.players[0]) || got[1].channel != redisx.UserChannel(f.players[1]) {
+		t.Fatalf("notifications = %+v", got)
+	}
+}
+
+func TestDeadLetterFencingIntegration(t *testing.T) {
+	pool := reaperIntegrationPostgres(t)
+	svc, _ := newReaperIntegrationService(t, pool)
+	ctx := t.Context()
+	t.Run("newer publication", func(t *testing.T) {
+		f, event, d, q := dispatchedFixture(t, pool)
+		q.Advance(time.Hour)
+		if err := d.Dispatch(ctx, f.submissionID); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.handleDeadLetter(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+		assertSubmissionLifecycle(t, pool, f.submissionID, "pending", nil, nil, 0)
+		event.Metadata[bus.HeaderSourceSequence] = "2"
+		if err := svc.handleDeadLetter(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+		failed, kind := "failed", "infrastructure_error"
+		assertSubmissionLifecycle(t, pool, f.submissionID, "completed", &failed, &kind, 0)
+	})
+	t.Run("reset and deduplicated publish", func(t *testing.T) {
+		f, event, d, _ := dispatchedFixture(t, pool)
+		applySubmissionState(t, pool, f.submissionID, reaperFixtureOpts{SubmissionStatus: "running", Attempts: 1, LeaseAge: -time.Second})
+		if err := svc.tick(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.Dispatch(ctx, f.submissionID); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.handleDeadLetter(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+		assertSubmissionLifecycle(t, pool, f.submissionID, "pending", nil, nil, 1)
+	})
+	t.Run("missing opponent", func(t *testing.T) {
+		f, event, _, _ := dispatchedFixture(t, pool)
+		if _, err := pool.Exec(ctx, "DELETE FROM match_players WHERE match_id=$1 AND user_id=$2", f.matchID, f.players[1]); err != nil {
+			t.Fatal(err)
+		}
+		if err := svc.handleDeadLetter(ctx, event); err == nil {
+			t.Fatal("expected missing opponent error")
+		}
+		assertSubmissionLifecycle(t, pool, f.submissionID, "pending", nil, nil, 0)
+	})
 }
 
 func TestReaperAdvisoryLockSkipsHeldTickIntegration(t *testing.T) {

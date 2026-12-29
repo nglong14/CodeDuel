@@ -37,8 +37,8 @@ func newService(
 	if logger == nil || pool == nil || publish == nil {
 		return nil, errors.New("initialize reaper: missing dependency")
 	}
-	if cfg.Interval <= 0 || cfg.MaxAttempts <= 0 || cfg.BatchSize <= 0 {
-		return nil, errors.New("initialize reaper: invalid config")
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("initialize reaper: %w", err)
 	}
 	return &service{
 		logger:  logger,
@@ -102,6 +102,9 @@ func (s *service) tick(ctx context.Context) (resultErr error) {
 	}()
 
 	if err := s.reclaimLeases(ctx, conn); err != nil {
+		return err
+	}
+	if err := s.publishFailures(ctx, conn); err != nil {
 		return err
 	}
 	return s.finalizeMatches(ctx, conn)

@@ -92,7 +92,24 @@ func TestProcessJobClaimHandling(t *testing.T) {
 			if err := service.processJob(t.Context(), job); (err != nil) != test.malformed {
 				t.Fatalf("processJob: %v", err)
 			}
-			assertSettlement(t, queue, test.wantAck)
+			switch {
+			case test.malformed:
+				if retry := readOneJudgeJob(t, queue); retry.Attempt != 2 {
+					t.Fatal("malformed job was not immediately retried")
+				}
+			case test.claim.Kind == claimRunning || test.claim.Kind == claimExpired:
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+				defer cancel()
+				if _, err := queue.Worker().Receive(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("premature retry: %v", err)
+				}
+				queue.Advance(service.recoveryInterval)
+				if retry := readOneJudgeJob(t, queue); retry.Attempt != 2 {
+					t.Fatal("expected delayed retry")
+				}
+			default:
+				assertSettlement(t, queue, test.wantAck)
+			}
 			if store.claimCalls != test.wantClaim || executeCalls != test.wantExecute ||
 				store.completeCalls != test.wantComplete || publishCalls != test.wantPublish {
 				t.Fatalf("calls claim/execute/complete/publish = %d/%d/%d/%d, want %d/%d/%d/%d",
@@ -273,14 +290,15 @@ func newTestJudgeService(
 	publish func(context.Context, bus.Notification) error,
 ) *judgeService {
 	return &judgeService{
-		logger:   slog.New(slog.DiscardHandler),
-		queue:    queue,
-		store:    store,
-		executor: executor,
-		publish:  publish,
-		consumer: "test-consumer",
-		lease:    time.Minute,
-		limits:   testLimits(),
+		logger:           slog.New(slog.DiscardHandler),
+		queue:            queue,
+		store:            store,
+		executor:         executor,
+		publish:          publish,
+		consumer:         "test-consumer",
+		lease:            time.Minute,
+		recoveryInterval: time.Second,
+		limits:           testLimits(),
 	}
 }
 

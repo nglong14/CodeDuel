@@ -62,6 +62,7 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 			redisx.PublishNotification(deps.Redis),
 			fmt.Sprintf("%s-%d", consumerPrefix, index+1),
 			deps.Config.Judge.AttemptLease,
+			deps.Config.Reaper.Interval,
 			limitsFromConfig(deps.Config.Judge),
 		)
 		if err != nil {

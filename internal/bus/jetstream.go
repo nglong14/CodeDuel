@@ -228,12 +228,17 @@ func (b *JetStream) ConfigureWorkQueue(ctx context.Context, options JetStreamOpt
 }
 
 func (b *JetStream) Publish(ctx context.Context, subject string, event proto.Event) error {
+	_, err := b.PublishWithSequence(ctx, subject, event)
+	return err
+}
+
+func (b *JetStream) PublishWithSequence(ctx context.Context, subject string, event proto.Event) (uint64, error) {
 	if err := b.check(ctx); err != nil {
-		return err
+		return 0, err
 	}
 	stream, err := publishStream(subject, event)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	msg := nats.NewMsg(b.subject(subject))
 	msg.Data = event.Payload
@@ -242,10 +247,11 @@ func (b *JetStream) Publish(ctx context.Context, subject string, event proto.Eve
 			msg.Header.Set(key, value)
 		}
 	}
-	if _, err := b.js.PublishMsg(ctx, msg, jetstream.WithExpectStream(b.stream(stream))); err != nil {
-		return fmt.Errorf("publish %s: %w", subject, err)
+	ack, err := b.js.PublishMsg(ctx, msg, jetstream.WithExpectStream(b.stream(stream)))
+	if err != nil {
+		return 0, fmt.Errorf("publish %s: %w", subject, err)
 	}
-	return nil
+	return ack.Sequence, nil
 }
 
 func (b *JetStream) Subscribe(ctx context.Context, o SubscriptionOptions) (Receiver, error) {
@@ -323,9 +329,12 @@ func (r jetStreamReceiver) Receive(ctx context.Context) (Delivery, error) {
 			}
 			return msg.DoubleAck(ctx)
 		},
-		retry: func(ctx context.Context) error {
+		retry: func(ctx context.Context, delay time.Duration) error {
 			if err := r.bus.check(ctx); err != nil {
 				return err
+			}
+			if delay > 0 {
+				return msg.NakWithDelay(delay)
 			}
 			return msg.Nak()
 		},

@@ -122,18 +122,13 @@ func TestDispatchPendingConcurrentAndDuplicateIntegration(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("stale count = %d", count)
 	}
-	// A stale scan within the deduplication window must not reinsert the job.
-	marker := uuid.New()
-	if err := dispatcher.publish(ctx, marker); err != nil {
-		t.Fatal(err)
-	}
-	assertDispatched(t, queue, marker)
+	assertDispatched(t, queue)
 }
 
 type failingJobQueue struct{}
 
-func (failingJobQueue) Publish(context.Context, string, proto.Event) error {
-	return errors.New("broker unavailable")
+func (failingJobQueue) PublishWithSequence(context.Context, string, proto.Event) (uint64, error) {
+	return 0, errors.New("broker unavailable")
 }
 
 func dispatchRequest(matchID uuid.UUID) Request {
@@ -161,11 +156,16 @@ func assertDispatched(t *testing.T, queue *bus.Memory, ids ...uuid.UUID) {
 		}
 		data, err := proto.DecodeSubmissionCreatedV1(job.Event)
 		if err != nil || !expected[data.SubmissionID] || job.Event.EventID() != data.SubmissionID {
-			t.Fatalf("unexpected submission %+v: %v", data, err)
+			t.Fatalf("unexpected submission %+v (event ID %q): %v", data, job.Event.EventID(), err)
 		}
 		delete(expected, data.SubmissionID)
 		if err := job.Ack(ctx); err != nil {
 			t.Fatal(err)
 		}
+	}
+	emptyCtx, stop := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer stop()
+	if extra, err := queue.Worker().Receive(emptyCtx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected empty queue, got event %q, err %v", extra.Event.EventID(), err)
 	}
 }

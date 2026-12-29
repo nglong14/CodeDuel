@@ -23,15 +23,16 @@ const judgeRetryInterval = 500 * time.Millisecond
 var errCompletionOwnershipLost = errors.New("submission completion ownership lost")
 
 type judgeService struct {
-	logger        *slog.Logger
-	queue         bus.Receiver
-	store         submissionStore
-	executor      Executor
-	publish       bus.PublishNotification
-	consumer      string
-	lease         time.Duration
-	limits        Limits
-	retryInterval time.Duration
+	logger           *slog.Logger
+	queue            bus.Receiver
+	store            submissionStore
+	executor         Executor
+	publish          bus.PublishNotification
+	consumer         string
+	lease            time.Duration
+	limits           Limits
+	retryInterval    time.Duration
+	recoveryInterval time.Duration
 }
 
 func newJudgeService(
@@ -41,25 +42,26 @@ func newJudgeService(
 	executor Executor,
 	publish bus.PublishNotification,
 	consumer string,
-	lease time.Duration,
+	lease, recoveryInterval time.Duration,
 	limits Limits,
 ) (*judgeService, error) {
-	if logger == nil || queue == nil || store == nil || executor == nil || publish == nil || consumer == "" || lease <= 0 {
+	if logger == nil || queue == nil || store == nil || executor == nil || publish == nil || consumer == "" || lease <= 0 || recoveryInterval <= 0 {
 		return nil, errors.New("initialize judge service: missing dependency")
 	}
 	if err := limits.Validate(); err != nil {
 		return nil, fmt.Errorf("initialize judge service limits: %w", err)
 	}
 	return &judgeService{
-		logger:        logger,
-		queue:         queue,
-		store:         store,
-		executor:      executor,
-		publish:       publish,
-		consumer:      consumer,
-		lease:         lease,
-		limits:        limits,
-		retryInterval: judgeRetryInterval,
+		logger:           logger,
+		queue:            queue,
+		store:            store,
+		executor:         executor,
+		publish:          publish,
+		consumer:         consumer,
+		lease:            lease,
+		recoveryInterval: recoveryInterval,
+		limits:           limits,
+		retryInterval:    judgeRetryInterval,
 	}, nil
 }
 
@@ -93,7 +95,8 @@ func (s *judgeService) run(readCtx, workCtx context.Context) error {
 func (s *judgeService) processJob(ctx context.Context, job bus.Delivery) (resultErr error) {
 	data, err := proto.DecodeSubmissionCreatedV1(job.Event)
 	if err != nil {
-		return fmt.Errorf("decode judge job: %w", err)
+		// NAK preserves max-delivery advisories, unlike Term.
+		return errors.Join(fmt.Errorf("decode judge job: %w", err), job.Retry(ctx))
 	}
 	id := uuid.MustParse(data.SubmissionID) // Validated by the v1 decoder.
 	ctx, span := telemetry.Tracer.Start(job.Context(ctx), "judge.process",
@@ -121,11 +124,12 @@ func (s *judgeService) processJob(ctx context.Context, job bus.Delivery) (result
 			"submission_id", id,
 			"lease_until", claim.LeaseUntil,
 		)
-		// This may be a redelivery of the live worker's only message.
-		return nil
+		// This may be the only copy. Give Reaper a tick after the lease
+		// expires instead of consuming the retry budget during execution.
+		return job.RetryAfter(ctx, max(time.Until(claim.LeaseUntil), 0)+s.recoveryInterval)
 	case claimExpired:
 		s.logger.Warn("leave expired judge attempt for reaper", "delivery_attempt", job.Attempt, "submission_id", id)
-		return nil
+		return job.RetryAfter(ctx, s.recoveryInterval)
 	case claimCompleted:
 		return s.publishAndFinalize(ctx, job, claim.Completed)
 	case claimAcquired:
