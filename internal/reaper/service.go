@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/codes"
 
@@ -22,49 +21,30 @@ const (
 	unlockTimeout     = 2 * time.Second
 )
 
-type recoveryQueue interface {
-	RecoverIdle(context.Context, string, time.Duration, string, int64) ([]bus.JudgeJob, string, error)
-	Finalize(context.Context, string) error
-}
-
-type submissionDispatcher interface {
-	Dispatch(context.Context, uuid.UUID) error
-}
-
 type service struct {
-	logger       *slog.Logger
-	pool         *pgxpool.Pool
-	queue        recoveryQueue
-	dispatcher   submissionDispatcher
-	publish      bus.PublishNotification
-	consumer     string
-	cfg          config.ReaperConfig
-	streamCursor string
+	logger  *slog.Logger
+	pool    *pgxpool.Pool
+	publish bus.PublishNotification
+	cfg     config.ReaperConfig
 }
 
 func newService(
 	logger *slog.Logger,
 	pool *pgxpool.Pool,
-	queue recoveryQueue,
-	dispatcher submissionDispatcher,
 	publish bus.PublishNotification,
-	consumer string,
 	cfg config.ReaperConfig,
 ) (*service, error) {
-	if logger == nil || pool == nil || queue == nil || dispatcher == nil || publish == nil || consumer == "" {
+	if logger == nil || pool == nil || publish == nil {
 		return nil, errors.New("initialize reaper: missing dependency")
 	}
-	if cfg.Interval <= 0 || cfg.MaxAttempts <= 0 || cfg.BatchSize <= 0 || cfg.StreamMinIdle < 0 {
-		return nil, errors.New("initialize reaper: invalid config")
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("initialize reaper: %w", err)
 	}
 	return &service{
-		logger:     logger,
-		pool:       pool,
-		queue:      queue,
-		dispatcher: dispatcher,
-		publish:    publish,
-		consumer:   consumer,
-		cfg:        cfg,
+		logger:  logger,
+		pool:    pool,
+		publish: publish,
+		cfg:     cfg,
 	}, nil
 }
 
@@ -124,7 +104,7 @@ func (s *service) tick(ctx context.Context) (resultErr error) {
 	if err := s.reclaimLeases(ctx, conn); err != nil {
 		return err
 	}
-	if err := s.sweepStream(ctx, conn); err != nil {
+	if err := s.publishFailures(ctx, conn); err != nil {
 		return err
 	}
 	return s.finalizeMatches(ctx, conn)

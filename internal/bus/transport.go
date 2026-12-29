@@ -30,6 +30,11 @@ type Publisher interface {
 	Publish(ctx context.Context, subject string, event proto.Event) error
 }
 
+// SequencedPublisher identifies the stored record, including on a duplicate publish.
+type SequencedPublisher interface {
+	PublishWithSequence(context.Context, string, proto.Event) (uint64, error)
+}
+
 // Subscriber opens independent durable readers of retained events.
 type Subscriber interface {
 	Subscribe(ctx context.Context, options SubscriptionOptions) (Receiver, error)
@@ -57,11 +62,20 @@ type Delivery struct {
 	Attempt uint64
 
 	ack   func(context.Context) error
-	retry func(context.Context) error
+	retry func(context.Context, time.Duration) error
 }
 
 func (d Delivery) Ack(ctx context.Context) error   { return d.ack(ctx) }
-func (d Delivery) Retry(ctx context.Context) error { return d.retry(ctx) }
+func (d Delivery) Retry(ctx context.Context) error { return d.retry(ctx, 0) }
+
+// RetryAfter releases this delivery until delay elapses. The next delivery
+// still counts toward the consumer's maximum.
+func (d Delivery) RetryAfter(ctx context.Context, delay time.Duration) error {
+	if delay <= 0 {
+		return errors.New("retry delay must be positive")
+	}
+	return d.retry(ctx, delay)
+}
 
 // Context extracts the producer's trace context.
 func (d Delivery) Context(ctx context.Context) context.Context { return d.Event.Context(ctx) }

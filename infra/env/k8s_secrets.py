@@ -4,7 +4,7 @@ Manages:
 - EKS Kubeconfig generation for the Kubernetes provider.
 - Namespaces with Pod Security Standards (PSS) 'restricted' mode enforced.
 - Generated strong JWT secret (≥ 32 bytes) per environment.
-- Kubernetes Secret 'codeduel-secrets' containing JWT_SECRET, POSTGRES_DSN, and REDIS_URL.
+- Kubernetes Secret 'codeduel-secrets' containing JWT_SECRET, POSTGRES_DSN, REDIS_URL, and NATS_URL.
 """
 
 from typing import NamedTuple
@@ -30,6 +30,7 @@ def configure_k8s_secrets(
     cluster_ca_data: pulumi.Input[str],
     postgres_dsn: pulumi.Input[str],
     redis_url: pulumi.Input[str],
+    nats_url: pulumi.Input[str],
 ) -> K8sResources:
     # 1. Kubernetes Provider bound to the shared EKS cluster
     kubeconfig = build_kubeconfig(cluster_name, cluster_endpoint, cluster_ca_data)
@@ -82,6 +83,7 @@ def configure_k8s_secrets(
             "JWT_SECRET": jwt_secret.result,
             "POSTGRES_DSN": postgres_dsn,
             "REDIS_URL": redis_url,
+            "NATS_URL": nats_url,
         },
         opts=pulumi.ResourceOptions(
             provider=provider,

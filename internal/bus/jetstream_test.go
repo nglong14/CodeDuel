@@ -39,7 +39,7 @@ func TestMoveDeadLetterRejectsInvalidAdvisory(t *testing.T) {
 		{name: "missing attempts", payload: `{"stream":"SUBMISSIONS","consumer":"judge","stream_seq":1}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := b.moveDeadLetter(context.Background(), []byte(tc.payload))
+			err := b.moveDeadLetter(context.Background(), []byte(tc.payload), nil)
 			if !errors.Is(err, errInvalidAdvisory) {
 				t.Fatalf("moveDeadLetter(%s) error = %v, want %v", tc.payload, err, errInvalidAdvisory)
 			}

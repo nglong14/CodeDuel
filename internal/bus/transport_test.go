@@ -15,6 +15,7 @@ import (
 )
 
 type testBus interface {
+	SequencedPublisher
 	Publisher
 	Subscriber
 	WorkQueue
@@ -77,7 +78,14 @@ func testTransport(t *testing.T, b testBus, expireWork func()) {
 	}
 
 	work := submissionEvent(t)
-	publishEvent(t, b, work)
+	seq, err := b.PublishWithSequence(ctx, work.Name, work)
+	if err != nil || seq == 0 {
+		t.Fatalf("publish sequence %d: %v", seq, err)
+	}
+	duplicate, err := b.PublishWithSequence(ctx, work.Name, work)
+	if err != nil || duplicate != seq {
+		t.Fatalf("duplicate sequence %d, want %d: %v", duplicate, seq, err)
+	}
 	firstWorker, secondWorker := b.Worker(), b.Worker()
 	first := receive(t, firstWorker)
 	if first.Attempt != 1 {
@@ -107,7 +115,24 @@ func testTransport(t *testing.T, b testBus, expireWork func()) {
 	if err := third.Ack(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// A stale dispatcher scan after settlement must also deduplicate.
+	publishEvent(t, b, work)
 	assertEmpty(t, secondWorker)
+	delayed := submissionEvent(t)
+	publishEvent(t, b, delayed)
+	delivery := receive(t, firstWorker)
+	if err := delivery.RetryAfter(ctx, 200*time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	assertEmpty(t, secondWorker)
+	expireWork()
+	retry := receive(t, secondWorker)
+	if retry.Attempt != 2 || retry.Event.EventID() != delayed.EventID() {
+		t.Fatalf("delayed retry: %+v", retry)
+	}
+	if err := retry.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	pending := make(chan error, 1)
 	go func() {

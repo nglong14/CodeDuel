@@ -34,7 +34,7 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 	registry := NewRegistry()
 	dispatcher, err := submission.NewDispatcher(
 		deps.Postgres,
-		redisx.NewJudgeQueue(deps.Redis),
+		deps.Bus,
 		deps.Config.Match.SubmissionReenqueueAfter,
 		submission.DefaultDispatchBatchSize,
 	)

@@ -32,16 +32,20 @@ type maxDeliveryAdvisory struct {
 
 var errInvalidAdvisory = errors.New("invalid max-delivery advisory")
 
+// OnDeadLetter runs after DLQ persistence and before source deletion. It may
+// be called more than once when a transfer is interrupted.
+type OnDeadLetter func(context.Context, proto.Event) error
+
 // RunDeadLetters transfers exhausted submission jobs until ctx is canceled
-// or an operation fails. The caller gets the error and the persisted advisory
-// stays eligible for retry when the handler is started again.
-func (b *JetStream) RunDeadLetters(ctx context.Context) error {
+// or the consumer fails. A failed transfer is delayed so other advisories
+// can still make progress.
+func (b *JetStream) RunDeadLetters(ctx context.Context, handle OnDeadLetter) error {
 	for {
 		msg, err := b.next(ctx, b.advisory)
 		if err != nil {
 			return err
 		}
-		if err := b.moveDeadLetter(ctx, msg.Data()); err != nil {
+		if err := b.moveDeadLetter(ctx, msg.Data(), handle); err != nil {
 			if errors.Is(err, errInvalidAdvisory) {
 				if ackErr := msg.DoubleAck(ctx); ackErr != nil {
 					return fmt.Errorf("acknowledge invalid max-delivery advisory: %w", ackErr)
@@ -49,10 +53,14 @@ func (b *JetStream) RunDeadLetters(ctx context.Context) error {
 				slog.Warn("discarded invalid max-delivery advisory", "error", err)
 				continue
 			}
-			if b.check(ctx) == nil {
-				err = errors.Join(err, msg.NakWithDelay(time.Second))
+			if stopped := b.check(ctx); stopped != nil {
+				return stopped
 			}
-			return fmt.Errorf("process max-delivery advisory: %w", err)
+			if nakErr := msg.NakWithDelay(time.Second); nakErr != nil {
+				return errors.Join(err, nakErr)
+			}
+			slog.WarnContext(ctx, "retrying failed dead-letter transfer", "err", err)
+			continue
 		}
 		if err := msg.DoubleAck(ctx); err != nil {
 			return fmt.Errorf("acknowledge max-delivery advisory: %w", err)
@@ -60,7 +68,7 @@ func (b *JetStream) RunDeadLetters(ctx context.Context) error {
 	}
 }
 
-func (b *JetStream) moveDeadLetter(ctx context.Context, payload []byte) error {
+func (b *JetStream) moveDeadLetter(ctx context.Context, payload []byte, handle OnDeadLetter) error {
 	var advisory maxDeliveryAdvisory
 	if err := json.Unmarshal(payload, &advisory); err != nil {
 		return fmt.Errorf("%w: decode payload: %w", errInvalidAdvisory, err)
@@ -79,6 +87,13 @@ func (b *JetStream) moveDeadLetter(ctx context.Context, payload []byte) error {
 	}
 	if err := b.publishDeadLetter(ctx, advisory, job); err != nil {
 		return err
+	}
+	if handle != nil {
+		event := proto.Event{Name: proto.EventSubmissionCreatedV1, Payload: job.Data, Metadata: readEventHeaders(job.Header)}
+		event.Metadata[HeaderSourceSequence] = strconv.FormatUint(advisory.Sequence, 10)
+		if err := handle(event.Context(ctx), event); err != nil {
+			return fmt.Errorf("handle exhausted submission %d: %w", advisory.Sequence, err)
+		}
 	}
 	if err := b.jobs.DeleteMsg(ctx, advisory.Sequence); err != nil && !errors.Is(err, jetstream.ErrMsgNotFound) {
 		return fmt.Errorf("delete exhausted submission %d: %w", advisory.Sequence, err)

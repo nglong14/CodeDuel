@@ -17,62 +17,54 @@ func TestProcessJobClaimHandling(t *testing.T) {
 	claimed := testClaimedSubmission()
 	tests := []struct {
 		name         string
-		job          bus.JudgeJob
+		malformed    bool
 		claim        claimResult
 		wantClaim    int
 		wantExecute  int
 		wantComplete int
 		wantPublish  int
-		wantQueueOps []string
+		wantAck      bool
 	}{
 		{
-			name:         "malformed",
-			job:          bus.JudgeJob{DeliveryID: "1-0", DecodeErr: errors.New("bad payload")},
-			wantQueueOps: []string{"finalize:1-0"},
+			name:      "malformed",
+			malformed: true,
+		}, {
+			name:      "missing",
+			claim:     claimResult{Kind: claimMissing},
+			wantClaim: 1,
+			wantAck:   true,
 		},
 		{
-			name:         "missing",
-			job:          bus.JudgeJob{DeliveryID: "2-0", SubmissionID: claimed.SubmissionID},
-			claim:        claimResult{Kind: claimMissing},
-			wantClaim:    1,
-			wantQueueOps: []string{"finalize:2-0"},
-		},
-		{
-			name:         "live running",
-			job:          bus.JudgeJob{DeliveryID: "3-0", SubmissionID: claimed.SubmissionID},
-			claim:        claimResult{Kind: claimRunning, LeaseUntil: time.Unix(100, 0)},
-			wantClaim:    1,
-			wantQueueOps: []string{"finalize:3-0"},
+			name:      "live running",
+			claim:     claimResult{Kind: claimRunning, LeaseUntil: time.Unix(100, 0)},
+			wantClaim: 1,
 		},
 		{
 			name:      "expired",
-			job:       bus.JudgeJob{DeliveryID: "4-0", SubmissionID: claimed.SubmissionID},
 			claim:     claimResult{Kind: claimExpired},
 			wantClaim: 1,
 		},
 		{
-			name:         "completed duplicate",
-			job:          bus.JudgeJob{DeliveryID: "5-0", SubmissionID: claimed.SubmissionID},
-			claim:        claimResult{Kind: claimCompleted, Completed: completed},
-			wantClaim:    1,
-			wantPublish:  2,
-			wantQueueOps: []string{"finalize:5-0"},
+			name:        "completed duplicate",
+			claim:       claimResult{Kind: claimCompleted, Completed: completed},
+			wantClaim:   1,
+			wantPublish: 2,
+			wantAck:     true,
 		},
 		{
 			name:         "acquired",
-			job:          bus.JudgeJob{DeliveryID: "6-0", SubmissionID: claimed.SubmissionID},
 			claim:        claimResult{Kind: claimAcquired, Claimed: claimed},
 			wantClaim:    1,
 			wantExecute:  1,
 			wantComplete: 1,
 			wantPublish:  2,
-			wantQueueOps: []string{"finalize:6-0"},
+			wantAck:      true,
 		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			queue := &fakeJudgeQueue{}
+			queue := bus.NewMemory()
 			store := &fakeSubmissionStore{
 				claim: test.claim,
 				completion: completionResult{
@@ -82,7 +74,7 @@ func TestProcessJobClaimHandling(t *testing.T) {
 			}
 			executeCalls := 0
 			publishCalls := 0
-			service := newTestJudgeService(queue, store, executorFunc(func(_ context.Context, request ExecutionRequest) (ExecutionOutcome, error) {
+			service := newTestJudgeService(queue.Worker(), store, executorFunc(func(_ context.Context, request ExecutionRequest) (ExecutionOutcome, error) {
 				executeCalls++
 				if request.Language != claimed.Language || string(request.Source) != string(claimed.Source) || len(request.Tests) != len(claimed.Tests) {
 					t.Fatalf("execution request = %#v", request)
@@ -93,17 +85,36 @@ func TestProcessJobClaimHandling(t *testing.T) {
 				return nil
 			})
 
-			if err := service.processJob(context.Background(), test.job); err != nil {
+			job := testDelivery(t, queue, claimed.SubmissionID)
+			if test.malformed {
+				job.Event.Payload = nil
+			}
+			if err := service.processJob(t.Context(), job); (err != nil) != test.malformed {
 				t.Fatalf("processJob: %v", err)
+			}
+			switch {
+			case test.malformed:
+				if retry := readOneJudgeJob(t, queue); retry.Attempt != 2 {
+					t.Fatal("malformed job was not immediately retried")
+				}
+			case test.claim.Kind == claimRunning || test.claim.Kind == claimExpired:
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+				defer cancel()
+				if _, err := queue.Worker().Receive(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("premature retry: %v", err)
+				}
+				queue.Advance(service.recoveryInterval)
+				if retry := readOneJudgeJob(t, queue); retry.Attempt != 2 {
+					t.Fatal("expected delayed retry")
+				}
+			default:
+				assertSettlement(t, queue, test.wantAck)
 			}
 			if store.claimCalls != test.wantClaim || executeCalls != test.wantExecute ||
 				store.completeCalls != test.wantComplete || publishCalls != test.wantPublish {
 				t.Fatalf("calls claim/execute/complete/publish = %d/%d/%d/%d, want %d/%d/%d/%d",
 					store.claimCalls, executeCalls, store.completeCalls, publishCalls,
 					test.wantClaim, test.wantExecute, test.wantComplete, test.wantPublish)
-			}
-			if !equalStrings(queue.operations, test.wantQueueOps) {
-				t.Fatalf("queue operations = %v, want %v", queue.operations, test.wantQueueOps)
 			}
 			if test.wantComplete == 1 {
 				want := terminalResult{Verdict: proto.VerdictFail, FailureKind: "wrong_answer", TestsPassed: 2}
@@ -116,77 +127,74 @@ func TestProcessJobClaimHandling(t *testing.T) {
 }
 
 func TestProcessJobExecutorErrorDoesNotAck(t *testing.T) {
-	queue := &fakeJudgeQueue{}
+	queue := bus.NewMemory()
 	store := &fakeSubmissionStore{claim: claimResult{Kind: claimAcquired, Claimed: testClaimedSubmission()}}
-	service := newTestJudgeService(queue, store, executorFunc(func(context.Context, ExecutionRequest) (ExecutionOutcome, error) {
+	service := newTestJudgeService(queue.Worker(), store, executorFunc(func(context.Context, ExecutionRequest) (ExecutionOutcome, error) {
 		return ExecutionOutcome{}, errors.New("executor unavailable")
 	}), func(context.Context, bus.Notification) error {
 		t.Fatal("publish called")
 		return nil
 	})
 
-	err := service.processJob(context.Background(), bus.JudgeJob{DeliveryID: "1-0", SubmissionID: testClaimedSubmission().SubmissionID})
+	err := service.processJob(context.Background(), testDelivery(t, queue, testClaimedSubmission().SubmissionID))
 	if err == nil {
 		t.Fatal("processJob returned nil error")
 	}
-	if store.completeCalls != 0 || len(queue.operations) != 0 {
-		t.Fatalf("complete calls = %d, queue operations = %v", store.completeCalls, queue.operations)
+	if store.completeCalls != 0 {
+		t.Fatalf("complete calls = %d", store.completeCalls)
 	}
+	assertSettlement(t, queue, false)
 }
 
 func TestProcessJobLostCompletionOwnershipDoesNotPublishOrAck(t *testing.T) {
 	claimed := testClaimedSubmission()
-	queue := &fakeJudgeQueue{}
+	queue := bus.NewMemory()
 	store := &fakeSubmissionStore{
 		claim:      claimResult{Kind: claimAcquired, Claimed: claimed},
 		completion: completionResult{Kind: completionLostOwnership},
 	}
-	service := newTestJudgeService(queue, store, executorFunc(func(context.Context, ExecutionRequest) (ExecutionOutcome, error) {
+	service := newTestJudgeService(queue.Worker(), store, executorFunc(func(context.Context, ExecutionRequest) (ExecutionOutcome, error) {
 		return ExecutionOutcome{Kind: OutcomeWrongAnswer, TestsPassed: 1}, nil
 	}), func(context.Context, bus.Notification) error {
 		t.Fatal("publish called")
 		return nil
 	})
 
-	err := service.processJob(context.Background(), bus.JudgeJob{DeliveryID: "1-0", SubmissionID: claimed.SubmissionID})
+	err := service.processJob(context.Background(), testDelivery(t, queue, claimed.SubmissionID))
 	if !errors.Is(err, errCompletionOwnershipLost) {
 		t.Fatalf("processJob error = %v, want %v", err, errCompletionOwnershipLost)
 	}
-	if len(queue.operations) != 0 {
-		t.Fatalf("queue operations = %v, want none", queue.operations)
-	}
+	assertSettlement(t, queue, false)
 }
 
 func TestProcessJobCompletionErrorDoesNotPublishOrAck(t *testing.T) {
 	claimed := testClaimedSubmission()
-	queue := &fakeJudgeQueue{}
+	queue := bus.NewMemory()
 	completionErr := errors.New("completion transaction failed")
 	store := &fakeSubmissionStore{
 		claim:       claimResult{Kind: claimAcquired, Claimed: claimed},
 		completeErr: completionErr,
 	}
-	service := newTestJudgeService(queue, store, executorFunc(func(context.Context, ExecutionRequest) (ExecutionOutcome, error) {
+	service := newTestJudgeService(queue.Worker(), store, executorFunc(func(context.Context, ExecutionRequest) (ExecutionOutcome, error) {
 		return ExecutionOutcome{Kind: OutcomeWrongAnswer, TestsPassed: 1}, nil
 	}), func(context.Context, bus.Notification) error {
 		t.Fatal("publish called")
 		return nil
 	})
 
-	err := service.processJob(context.Background(), bus.JudgeJob{DeliveryID: "1-0", SubmissionID: claimed.SubmissionID})
+	err := service.processJob(context.Background(), testDelivery(t, queue, claimed.SubmissionID))
 	if !errors.Is(err, completionErr) {
 		t.Fatalf("processJob error = %v, want %v", err, completionErr)
 	}
-	if len(queue.operations) != 0 {
-		t.Fatalf("queue operations = %v, want none", queue.operations)
-	}
+	assertSettlement(t, queue, false)
 }
 
 func TestPublishAndFinalizePublishesAllBeforeFinalizing(t *testing.T) {
-	queue := &fakeJudgeQueue{}
+	queue := bus.NewMemory()
 	completed := testCompletedSubmission()
 	completed.WinnerID = completed.Players[0]
 	var channels []string
-	service := newTestJudgeService(queue, &fakeSubmissionStore{}, executorFunc(nil), func(_ context.Context, event bus.Notification) error {
+	service := newTestJudgeService(queue.Worker(), &fakeSubmissionStore{}, executorFunc(nil), func(_ context.Context, event bus.Notification) error {
 		channels = append(channels, event.Recipients[0].String())
 		if len(channels) == 1 {
 			return errors.New("publish failed")
@@ -194,57 +202,56 @@ func TestPublishAndFinalizePublishesAllBeforeFinalizing(t *testing.T) {
 		return nil
 	})
 
-	if err := service.publishAndFinalize(context.Background(), "1-0", completed); err == nil {
+	if err := service.publishAndFinalize(t.Context(), testDelivery(t, queue, completed.SubmissionID), completed); err == nil {
 		t.Fatal("publishAndFinalize returned nil error")
 	}
 	wantChannels := []string{completed.Players[0].String(), completed.Players[1].String()}
 	if !equalStrings(channels, wantChannels) {
 		t.Fatalf("published channels = %v, want %v", channels, wantChannels)
 	}
-	if len(queue.operations) != 0 {
-		t.Fatalf("queue operations = %v, want none", queue.operations)
+	assertSettlement(t, queue, false)
+}
+
+func publishJob(t *testing.T, queue *bus.Memory, id uuid.UUID) {
+	t.Helper()
+	event, err := proto.EncodeSubmissionCreatedV1(t.Context(), proto.SubmissionCreatedV1Data{SubmissionID: id.String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := queue.Publish(t.Context(), event.Name, event); err != nil {
+		t.Fatal(err)
 	}
 }
 
-func TestFinalizeJobAtomically(t *testing.T) {
-	t.Run("success", func(t *testing.T) {
-		queue := &fakeJudgeQueue{}
-		service := newTestJudgeService(queue, &fakeSubmissionStore{}, executorFunc(nil), func(context.Context, bus.Notification) error { return nil })
-		if err := service.finalizeJob(context.Background(), "1-0"); err != nil {
-			t.Fatalf("finalizeJob: %v", err)
-		}
-		want := []string{"finalize:1-0"}
-		if !equalStrings(queue.operations, want) {
-			t.Fatalf("operations = %v, want %v", queue.operations, want)
-		}
-	})
-
-	t.Run("failure", func(t *testing.T) {
-		finalizeErr := errors.New("finalize failed")
-		queue := &fakeJudgeQueue{finalizeErr: finalizeErr}
-		service := newTestJudgeService(queue, &fakeSubmissionStore{}, executorFunc(nil), func(context.Context, bus.Notification) error { return nil })
-		if err := service.finalizeJob(context.Background(), "2-0"); !errors.Is(err, finalizeErr) {
-			t.Fatalf("finalizeJob error = %v, want %v", err, finalizeErr)
-		}
-		want := []string{"finalize:2-0"}
-		if !equalStrings(queue.operations, want) {
-			t.Fatalf("operations = %v, want %v", queue.operations, want)
-		}
-	})
+func readOneJudgeJob(t *testing.T, queue *bus.Memory) bus.Delivery {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	delivery, err := queue.Worker().Receive(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return delivery
 }
 
-type fakeJudgeQueue struct {
-	operations  []string
-	finalizeErr error
+func testDelivery(t *testing.T, queue *bus.Memory, id uuid.UUID) bus.Delivery {
+	t.Helper()
+	publishJob(t, queue, id)
+	return readOneJudgeJob(t, queue)
 }
 
-func (*fakeJudgeQueue) Read(context.Context, string, int64, time.Duration) ([]bus.JudgeJob, error) {
-	return nil, nil
-}
-
-func (q *fakeJudgeQueue) Finalize(_ context.Context, entryID string) error {
-	q.operations = append(q.operations, "finalize:"+entryID)
-	return q.finalizeErr
+// After expiry, outstanding work precedes a newly published marker.
+func assertSettlement(t *testing.T, queue *bus.Memory, acked bool) {
+	t.Helper()
+	queue.Advance(time.Hour)
+	marker := uuid.New()
+	next := testDelivery(t, queue, marker)
+	if (next.Event.EventID() == marker.String()) != acked {
+		t.Fatalf("next event %q (attempt %d), expected prior work acknowledged = %t", next.Event.EventID(), next.Attempt, acked)
+	}
+	if err := next.Ack(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 }
 
 type fakeSubmissionStore struct {
@@ -277,20 +284,21 @@ func (f executorFunc) Execute(ctx context.Context, request ExecutionRequest) (Ex
 func (f executorFunc) Close() error { return nil }
 
 func newTestJudgeService(
-	queue judgeQueue,
+	queue bus.Receiver,
 	store submissionStore,
 	executor Executor,
 	publish func(context.Context, bus.Notification) error,
 ) *judgeService {
 	return &judgeService{
-		logger:   slog.New(slog.DiscardHandler),
-		queue:    queue,
-		store:    store,
-		executor: executor,
-		publish:  publish,
-		consumer: "test-consumer",
-		lease:    time.Minute,
-		limits:   testLimits(),
+		logger:           slog.New(slog.DiscardHandler),
+		queue:            queue,
+		store:            store,
+		executor:         executor,
+		publish:          publish,
+		consumer:         "test-consumer",
+		lease:            time.Minute,
+		recoveryInterval: time.Second,
+		limits:           testLimits(),
 	}
 }
 

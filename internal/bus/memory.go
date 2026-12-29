@@ -23,10 +23,15 @@ type Memory struct {
 	streams map[string]*memoryStream
 }
 
+type seenEvent struct {
+	sequence uint64
+	expiry   time.Time
+}
+
 type memoryStream struct {
 	sequence uint64
 	records  []memoryRecord
-	seen     map[string]time.Time
+	seen     map[string]seenEvent
 	readers  map[string]*memoryReader
 }
 
@@ -59,7 +64,7 @@ func NewMemory() *Memory {
 	m := &Memory{changed: make(chan struct{}), streams: make(map[string]*memoryStream)}
 	for _, name := range []string{Submissions, MatchEvents, UserEvents} {
 		m.streams[name] = &memoryStream{
-			seen: make(map[string]time.Time), readers: make(map[string]*memoryReader),
+			seen: make(map[string]seenEvent), readers: make(map[string]*memoryReader),
 		}
 	}
 	jobs := m.streams[Submissions]
@@ -88,8 +93,8 @@ func (m *Memory) Advance(delta time.Duration) {
 	}
 	m.now = m.now.Add(delta)
 	for _, stream := range m.streams {
-		for id, expiry := range stream.seen {
-			if !m.now.Before(expiry) {
+		for id, seen := range stream.seen {
+			if !m.now.Before(seen.expiry) {
 				delete(stream.seen, id)
 			}
 		}
@@ -98,26 +103,31 @@ func (m *Memory) Advance(delta time.Duration) {
 }
 
 func (m *Memory) Publish(ctx context.Context, subject string, event proto.Event) error {
+	_, err := m.PublishWithSequence(ctx, subject, event)
+	return err
+}
+
+func (m *Memory) PublishWithSequence(ctx context.Context, subject string, event proto.Event) (uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.check(ctx); err != nil {
-		return err
+		return 0, err
 	}
 	name, err := publishStream(subject, event)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	stream := m.streams[name]
 	if id := event.EventID(); id != "" {
-		if _, duplicate := stream.seen[id]; duplicate {
-			return nil
+		if seen, duplicate := stream.seen[id]; duplicate {
+			return seen.sequence, nil
 		}
-		stream.seen[id] = m.now.Add(dedupWindow)
+		stream.seen[id] = seenEvent{sequence: stream.sequence + 1, expiry: m.now.Add(dedupWindow)}
 	}
 	stream.sequence++
 	stream.records = append(stream.records, memoryRecord{sequence: stream.sequence, event: copyEvent(event)})
 	m.signal()
-	return nil
+	return stream.sequence, nil
 }
 
 func (m *Memory) Subscribe(ctx context.Context, o SubscriptionOptions) (Receiver, error) {
@@ -214,7 +224,7 @@ func (r *memoryReader) take() (Delivery, bool) {
 
 func (r *memoryReader) delivery(record memoryRecord, attempt uint64) Delivery {
 	settled := false
-	settle := func(ctx context.Context, retry bool) error {
+	settle := func(ctx context.Context, retry bool, delay time.Duration) error {
 		r.bus.mu.Lock()
 		defer r.bus.mu.Unlock()
 		if err := r.bus.check(ctx); err != nil {
@@ -230,7 +240,7 @@ func (r *memoryReader) delivery(record memoryRecord, attempt uint64) Delivery {
 		}
 		if retry {
 			if pending.number == attempt {
-				pending.deadline = r.bus.now
+				pending.deadline = r.bus.now.Add(delay)
 				r.pending[record.sequence] = pending
 			}
 		} else {
@@ -246,8 +256,8 @@ func (r *memoryReader) delivery(record memoryRecord, attempt uint64) Delivery {
 	}
 	return Delivery{
 		Subject: record.event.Name, Event: copyEvent(record.event), Attempt: attempt,
-		ack:   func(ctx context.Context) error { return settle(ctx, false) },
-		retry: func(ctx context.Context) error { return settle(ctx, true) },
+		ack:   func(ctx context.Context) error { return settle(ctx, false, 0) },
+		retry: func(ctx context.Context, delay time.Duration) error { return settle(ctx, true, delay) },
 	}
 }
 

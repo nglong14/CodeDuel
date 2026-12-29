@@ -14,59 +14,54 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/nglong14/CodeDuel/internal/bus"
+	"github.com/nglong14/CodeDuel/internal/proto"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
-const (
-	judgeReadBlock     = 250 * time.Millisecond
-	judgeRetryInterval = 500 * time.Millisecond
-)
+const judgeRetryInterval = 500 * time.Millisecond
 
 var errCompletionOwnershipLost = errors.New("submission completion ownership lost")
 
-type judgeQueue interface {
-	Read(context.Context, string, int64, time.Duration) ([]bus.JudgeJob, error)
-	Finalize(context.Context, string) error
-}
-
 type judgeService struct {
-	logger        *slog.Logger
-	queue         judgeQueue
-	store         submissionStore
-	executor      Executor
-	publish       bus.PublishNotification
-	consumer      string
-	lease         time.Duration
-	limits        Limits
-	retryInterval time.Duration
+	logger           *slog.Logger
+	queue            bus.Receiver
+	store            submissionStore
+	executor         Executor
+	publish          bus.PublishNotification
+	consumer         string
+	lease            time.Duration
+	limits           Limits
+	retryInterval    time.Duration
+	recoveryInterval time.Duration
 }
 
 func newJudgeService(
 	logger *slog.Logger,
-	queue judgeQueue,
+	queue bus.Receiver,
 	store submissionStore,
 	executor Executor,
 	publish bus.PublishNotification,
 	consumer string,
-	lease time.Duration,
+	lease, recoveryInterval time.Duration,
 	limits Limits,
 ) (*judgeService, error) {
-	if logger == nil || queue == nil || store == nil || executor == nil || publish == nil || consumer == "" || lease <= 0 {
+	if logger == nil || queue == nil || store == nil || executor == nil || publish == nil || consumer == "" || lease <= 0 || recoveryInterval <= 0 {
 		return nil, errors.New("initialize judge service: missing dependency")
 	}
 	if err := limits.Validate(); err != nil {
 		return nil, fmt.Errorf("initialize judge service limits: %w", err)
 	}
 	return &judgeService{
-		logger:        logger,
-		queue:         queue,
-		store:         store,
-		executor:      executor,
-		publish:       publish,
-		consumer:      consumer,
-		lease:         lease,
-		limits:        limits,
-		retryInterval: judgeRetryInterval,
+		logger:           logger,
+		queue:            queue,
+		store:            store,
+		executor:         executor,
+		publish:          publish,
+		consumer:         consumer,
+		lease:            lease,
+		recoveryInterval: recoveryInterval,
+		limits:           limits,
+		retryInterval:    judgeRetryInterval,
 	}, nil
 }
 
@@ -75,7 +70,7 @@ func (s *judgeService) run(readCtx, workCtx context.Context) error {
 		if err := readCtx.Err(); err != nil {
 			return err
 		}
-		jobs, err := s.queue.Read(readCtx, s.consumer, 1, judgeReadBlock)
+		job, err := s.queue.Receive(readCtx)
 		if err != nil {
 			if readCtx.Err() != nil {
 				return readCtx.Err()
@@ -86,31 +81,27 @@ func (s *judgeService) run(readCtx, workCtx context.Context) error {
 			}
 			continue
 		}
-		for _, job := range jobs {
-			if err := s.processJob(workCtx, job); err != nil {
-				s.logger.Error("process judge job failed",
-					"consumer", s.consumer,
-					"entry_id", job.DeliveryID,
-					"submission_id", job.SubmissionID,
-					"err", err,
-				)
-			}
+		if err := s.processJob(workCtx, job); err != nil {
+			s.logger.Error("process judge job failed",
+				"consumer", s.consumer,
+				"event_id", job.Event.EventID(),
+				"delivery_attempt", job.Attempt,
+				"err", err,
+			)
 		}
 	}
 }
 
-func (s *judgeService) processJob(ctx context.Context, job bus.JudgeJob) (resultErr error) {
-	if job.DeliveryID == "" {
-		return errors.New("process judge job: missing entry ID")
+func (s *judgeService) processJob(ctx context.Context, job bus.Delivery) (resultErr error) {
+	data, err := proto.DecodeSubmissionCreatedV1(job.Event)
+	if err != nil {
+		// NAK preserves max-delivery advisories, unlike Term.
+		return errors.Join(fmt.Errorf("decode judge job: %w", err), job.Retry(ctx))
 	}
-	if job.DecodeErr != nil {
-		s.logger.Warn("discard malformed judge job", "entry_id", job.DeliveryID, "err", job.DecodeErr)
-		return s.finalizeJob(ctx, job.DeliveryID)
-	}
-
-	ctx, span := telemetry.Tracer.Start(telemetry.Extract(ctx, job.Trace), "judge.process",
+	id := uuid.MustParse(data.SubmissionID) // Validated by the v1 decoder.
+	ctx, span := telemetry.Tracer.Start(job.Context(ctx), "judge.process",
 		trace.WithSpanKind(trace.SpanKindConsumer),
-		trace.WithAttributes(attribute.String("submission.id", job.SubmissionID.String())))
+		trace.WithAttributes(attribute.String("submission.id", id.String())))
 	defer func() {
 		if resultErr != nil {
 			span.SetStatus(codes.Error, "judge job failed")
@@ -119,29 +110,31 @@ func (s *judgeService) processJob(ctx context.Context, job bus.JudgeJob) (result
 	}()
 
 	attemptToken := uuid.New()
-	claim, err := s.store.Claim(ctx, job.SubmissionID, attemptToken, s.lease)
+	claim, err := s.store.Claim(ctx, id, attemptToken, s.lease)
 	if err != nil {
-		return fmt.Errorf("claim submission %s: %w", job.SubmissionID, err)
+		return fmt.Errorf("claim submission %s: %w", id, err)
 	}
 	switch claim.Kind {
 	case claimMissing:
-		s.logger.Warn("discard judge job for missing submission", "entry_id", job.DeliveryID, "submission_id", job.SubmissionID)
-		return s.finalizeJob(ctx, job.DeliveryID)
+		s.logger.Warn("discard judge job for missing submission", "delivery_attempt", job.Attempt, "submission_id", id)
+		return job.Ack(ctx)
 	case claimRunning:
-		s.logger.Info("discard duplicate judge job owned by live attempt",
-			"entry_id", job.DeliveryID,
-			"submission_id", job.SubmissionID,
+		s.logger.Info("defer judge delivery owned by live attempt",
+			"delivery_attempt", job.Attempt,
+			"submission_id", id,
 			"lease_until", claim.LeaseUntil,
 		)
-		return s.finalizeJob(ctx, job.DeliveryID)
+		// This may be the only copy. Give Reaper a tick after the lease
+		// expires instead of consuming the retry budget during execution.
+		return job.RetryAfter(ctx, max(time.Until(claim.LeaseUntil), 0)+s.recoveryInterval)
 	case claimExpired:
-		s.logger.Warn("leave expired judge attempt for reaper", "entry_id", job.DeliveryID, "submission_id", job.SubmissionID)
-		return nil
+		s.logger.Warn("leave expired judge attempt for reaper", "delivery_attempt", job.Attempt, "submission_id", id)
+		return job.RetryAfter(ctx, s.recoveryInterval)
 	case claimCompleted:
-		return s.publishAndFinalize(ctx, job.DeliveryID, claim.Completed)
+		return s.publishAndFinalize(ctx, job, claim.Completed)
 	case claimAcquired:
 	default:
-		return fmt.Errorf("claim submission %s: unknown disposition %d", job.SubmissionID, claim.Kind)
+		return fmt.Errorf("claim submission %s: unknown disposition %d", id, claim.Kind)
 	}
 
 	request := ExecutionRequest{
@@ -159,18 +152,18 @@ func (s *judgeService) processJob(ctx context.Context, job bus.JudgeJob) (result
 	}
 	execution.End()
 	if err != nil {
-		return fmt.Errorf("execute submission %s: %w", job.SubmissionID, err)
+		return fmt.Errorf("execute submission %s: %w", id, err)
 	}
 	terminal, err := terminalResultFromOutcome(outcome, len(claim.Claimed.Tests))
 	if err != nil {
-		return fmt.Errorf("classify submission %s: %w", job.SubmissionID, err)
+		return fmt.Errorf("classify submission %s: %w", id, err)
 	}
 	completion, err := s.store.Complete(ctx, claim.Claimed, terminal)
 	if err != nil {
-		return fmt.Errorf("complete submission %s: %w", job.SubmissionID, err)
+		return fmt.Errorf("complete submission %s: %w", id, err)
 	}
 	if completion.Kind != completionApplied {
-		return fmt.Errorf("complete submission %s: %w", job.SubmissionID, errCompletionOwnershipLost)
+		return fmt.Errorf("complete submission %s: %w", id, errCompletionOwnershipLost)
 	}
 	span.SetAttributes(attribute.String("match.id", completion.Completed.MatchID.String()))
 	telemetry.JudgingOutcomes.Add(ctx, 1, metric.WithAttributes(attribute.String("verdict", completion.Completed.Verdict)))
@@ -181,10 +174,10 @@ func (s *judgeService) processJob(ctx context.Context, job bus.JudgeJob) (result
 		"tests_passed", completion.Completed.TestsPassed,
 		"winner_id", completion.Completed.WinnerID,
 	)
-	return s.publishAndFinalize(ctx, job.DeliveryID, completion.Completed)
+	return s.publishAndFinalize(ctx, job, completion.Completed)
 }
 
-func (s *judgeService) publishAndFinalize(ctx context.Context, entryID string, completed completedSubmission) error {
+func (s *judgeService) publishAndFinalize(ctx context.Context, job bus.Delivery, completed completedSubmission) error {
 	publishCtx, span := telemetry.Tracer.Start(ctx, "judge.result.publish", trace.WithSpanKind(trace.SpanKindProducer))
 	events, err := buildResultEvents(publishCtx, completed)
 	if err != nil {
@@ -204,14 +197,7 @@ func (s *judgeService) publishAndFinalize(ctx context.Context, entryID string, c
 		return errors.Join(publishErrors...)
 	}
 	span.End()
-	return s.finalizeJob(ctx, entryID)
-}
-
-func (s *judgeService) finalizeJob(ctx context.Context, entryID string) error {
-	if err := s.queue.Finalize(ctx, entryID); err != nil {
-		return err
-	}
-	return nil
+	return job.Ack(ctx)
 }
 
 func waitJudgeRetry(ctx context.Context, delay time.Duration) error {

@@ -64,6 +64,26 @@ func TestJetStreamContract(t *testing.T) {
 	testTransport(t, b, func() {}) // The next pull waits for the broker's acknowledgment timer.
 }
 
+func TestJetStreamWorkerCrashRedelivery(t *testing.T) {
+	b, url := jetStreamIntegration(t, JetStreamOptions{WorkAckWait: 300 * time.Millisecond})
+	work := submissionEvent(t)
+	publishEvent(t, b, work)
+	first := receive(t, b.Worker())
+	b.Close() // Simulate loss of the worker connection before acknowledgment.
+	replacement, err := openJetStream(t.Context(), url, JetStreamOptions{}, b.namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	retry := receive(t, replacement.Worker())
+	if first.Attempt != 1 || retry.Attempt != 2 || retry.Event.EventID() != work.EventID() || !bytes.Equal(retry.Event.Payload, work.Payload) {
+		t.Fatalf("unexpected redelivery %+v", retry)
+	}
+	if err := retry.Ack(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestJetStreamProvisionAndResume(t *testing.T) {
 	initialLimits := JetStreamOptions{WorkAckWait: 3 * time.Minute, WorkMaxDeliver: 8}
 	b, url := jetStreamIntegration(t, initialLimits)
@@ -94,6 +114,12 @@ func TestJetStreamProvisionAndResume(t *testing.T) {
 	}
 	defer reopened.Close()
 
+	if err := reopened.ValidateWorkLease(ctx, initialLimits.WorkAckWait); err == nil {
+		t.Fatal("accepted an attempt lease as long as the durable ack deadline")
+	}
+	if err := reopened.ValidateWorkLease(ctx, time.Minute); err != nil {
+		t.Fatal(err)
+	}
 	config := reopened.work.CachedInfo().Config
 	if config.AckWait != initialLimits.WorkAckWait || config.MaxDeliver != initialLimits.WorkMaxDeliver {
 		t.Fatalf("opening with default options reset the worker limits to %s and %d", config.AckWait, config.MaxDeliver)
@@ -202,25 +228,31 @@ func TestJetStreamDeadLetters(t *testing.T) {
 	if _, err := b.js.UpdateStream(ctx, rejecting); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.RunDeadLetters(ctx); err == nil || !strings.Contains(err.Error(), "publish dead letter") {
+	if err := b.moveDeadLetter(ctx, raw.Data, nil); err == nil || !strings.Contains(err.Error(), "publish dead letter") {
 		t.Fatalf("expected the handler to surface failed DLQ publish, got %v", err)
 	}
-	source, err := b.jobs.GetMsg(ctx, advisory.Sequence)
+	_, err = b.jobs.GetMsg(ctx, advisory.Sequence)
 	if err != nil {
 		t.Fatalf("failed DLQ publish lost original message: %v", err)
 	}
 	if _, err := b.js.UpdateStream(ctx, config); err != nil {
 		t.Fatal(err)
 	}
-	// Simulate losing the handler after the DLQ publish acknowledgment and
-	// before source deletion. On retry the same publish ID must deduplicate.
-	if err := b.publishDeadLetter(ctx, advisory, source); err != nil {
-		t.Fatal(err)
+	// Failure after DLQ persistence must leave the advisory and source retryable.
+	failed := errors.New("database offline")
+	if err := b.moveDeadLetter(ctx, raw.Data, func(context.Context, proto.Event) error { return failed }); !errors.Is(err, failed) {
+		t.Fatalf("callback failure: %v", err)
+	}
+	if _, err := b.jobs.GetMsg(ctx, advisory.Sequence); err != nil {
+		t.Fatalf("source lost after callback failure: %v", err)
 	}
 	handler, stopHandler := context.WithCancel(ctx)
 	defer stopHandler()
 	done := make(chan error, 1)
-	go func() { done <- b.RunDeadLetters(handler) }()
+	var handled proto.Event
+	go func() {
+		done <- b.RunDeadLetters(handler, func(_ context.Context, event proto.Event) error { handled = event; return nil })
+	}()
 	for {
 		_, err := advisories.GetMsg(ctx, 1)
 		if errors.Is(err, jetstream.ErrMsgNotFound) {
@@ -243,6 +275,9 @@ func TestJetStreamDeadLetters(t *testing.T) {
 	}
 	if _, err := b.jobs.GetMsg(ctx, advisory.Sequence); !errors.Is(err, jetstream.ErrMsgNotFound) {
 		t.Fatalf("dead-lettered submission was not deleted: %v", err)
+	}
+	if handled.Metadata[HeaderSourceSequence] != strconv.FormatUint(advisory.Sequence, 10) || handled.EventID() != work.EventID() || !bytes.Equal(handled.Payload, work.Payload) {
+		t.Fatalf("unexpected exhausted event: %+v", handled)
 	}
 	info, err := dlq.Info(ctx)
 	if err != nil {
@@ -269,5 +304,58 @@ func TestJetStreamDeadLetters(t *testing.T) {
 		if got := headerValue(deadLetter.Header, key); got != want {
 			t.Errorf("dead-letter header %s = %q, want %q", key, got, want)
 		}
+	}
+}
+
+func TestJetStreamPoisonJobDoesNotBlockDeadLetters(t *testing.T) {
+	b, _ := jetStreamIntegration(t, JetStreamOptions{WorkAckWait: time.Minute, WorkMaxDeliver: 2})
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	bad, good := submissionEvent(t), submissionEvent(t)
+	bad.Payload = []byte("invalid")
+	worker := b.Worker()
+	for _, event := range []proto.Event{bad, good} {
+		publishEvent(t, b, event)
+		for want := uint64(1); want <= 2; want++ {
+			delivery := receive(t, worker)
+			if delivery.Attempt != want || delivery.Event.EventID() != event.EventID() {
+				t.Fatalf("delivery = %+v", delivery)
+			}
+			if err := delivery.Retry(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	assertEmpty(t, worker)
+	calls := make(chan string, 10)
+	done := make(chan error, 1)
+	go func() {
+		done <- b.RunDeadLetters(ctx, func(_ context.Context, event proto.Event) error {
+			select {
+			case calls <- event.EventID():
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			if event.EventID() == bad.EventID() {
+				return errors.New("persistent failure")
+			}
+			return nil
+		})
+	}()
+	for _, want := range []string{bad.EventID(), good.EventID(), bad.EventID()} {
+		select {
+		case got := <-calls:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case err := <-done:
+			t.Fatalf("handler stopped early: %v", err)
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for retry")
+		}
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
 	}
 }

@@ -12,16 +12,18 @@ import (
 )
 
 type Config struct {
-	AppEnv    string
-	Auth      AuthConfig
-	Postgres  PostgresConfig
-	Redis     RedisConfig
-	Match     MatchConfig
-	Log       LogConfig
-	Telemetry TelemetryConfig
-	Gateway   GatewayConfig
-	Judge     JudgeConfig
-	Reaper    ReaperConfig
+	AppEnv            string
+	Auth              AuthConfig
+	Postgres          PostgresConfig
+	Redis             RedisConfig
+	NATSURL           string
+	SubmissionAckWait time.Duration
+	Match             MatchConfig
+	Log               LogConfig
+	Telemetry         TelemetryConfig
+	Gateway           GatewayConfig
+	Judge             JudgeConfig
+	Reaper            ReaperConfig
 }
 
 type PostgresConfig struct {
@@ -92,10 +94,9 @@ type JudgeConfig struct {
 }
 
 type ReaperConfig struct {
-	Interval      time.Duration
-	MaxAttempts   int
-	StreamMinIdle time.Duration
-	BatchSize     int
+	Interval    time.Duration
+	MaxAttempts int
+	BatchSize   int
 }
 
 const judgeSetupMargin = 5 * time.Second
@@ -140,7 +141,7 @@ func (c JudgeConfig) Validate() error {
 	return nil
 }
 
-func (c ReaperConfig) Validate(attemptLease time.Duration) error {
+func (c ReaperConfig) Validate() error {
 	if c.Interval <= 0 {
 		return fmt.Errorf("REAPER_INTERVAL must be positive")
 	}
@@ -149,12 +150,6 @@ func (c ReaperConfig) Validate(attemptLease time.Duration) error {
 	}
 	if c.BatchSize <= 0 {
 		return fmt.Errorf("REAPER_BATCH_SIZE must be positive")
-	}
-	if c.StreamMinIdle <= 0 {
-		return fmt.Errorf("REAPER_STREAM_MIN_IDLE must be positive")
-	}
-	if c.StreamMinIdle <= attemptLease {
-		return fmt.Errorf("REAPER_STREAM_MIN_IDLE must exceed JUDGE_ATTEMPT_LEASE")
 	}
 	return nil
 }
@@ -188,13 +183,22 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	reaper, err := loadReaperConfig(judge.AttemptLease)
+	ackWait, err := positiveDuration("SUBMISSION_ACK_WAIT", "2m")
+	if err != nil {
+		return nil, err
+	}
+	if ackWait <= judge.AttemptLease {
+		return nil, fmt.Errorf("SUBMISSION_ACK_WAIT must exceed JUDGE_ATTEMPT_LEASE")
+	}
+	reaper, err := loadReaperConfig()
 	if err != nil {
 		return nil, err
 	}
 
 	cfg := &Config{
-		AppEnv: appEnv,
+		AppEnv:            appEnv,
+		NATSURL:           envOr("NATS_URL", "nats://localhost:4222"),
+		SubmissionAckWait: ackWait,
 		Auth: AuthConfig{
 			TokenTTL: authTokenTTL,
 		},
@@ -320,12 +324,8 @@ func loadJudgeConfig() (JudgeConfig, error) {
 	return cfg, nil
 }
 
-func loadReaperConfig(attemptLease time.Duration) (ReaperConfig, error) {
+func loadReaperConfig() (ReaperConfig, error) {
 	interval, err := positiveDuration("REAPER_INTERVAL", "10s")
-	if err != nil {
-		return ReaperConfig{}, err
-	}
-	streamMinIdle, err := positiveDuration("REAPER_STREAM_MIN_IDLE", "2m")
 	if err != nil {
 		return ReaperConfig{}, err
 	}
@@ -338,12 +338,11 @@ func loadReaperConfig(attemptLease time.Duration) (ReaperConfig, error) {
 		return ReaperConfig{}, err
 	}
 	cfg := ReaperConfig{
-		Interval:      interval,
-		MaxAttempts:   int(maxAttempts),
-		StreamMinIdle: streamMinIdle,
-		BatchSize:     int(batchSize),
+		Interval:    interval,
+		MaxAttempts: int(maxAttempts),
+		BatchSize:   int(batchSize),
 	}
-	if err := cfg.Validate(attemptLease); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return ReaperConfig{}, fmt.Errorf("validate Reaper config: %w", err)
 	}
 	return cfg, nil
