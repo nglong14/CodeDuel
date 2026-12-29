@@ -6,7 +6,8 @@ Real-time backend for 1v1 programming duels. Two players enter a FIFO queue, rec
 **Clients:** `duelcli`, a WebSocket test client, and a React browser client maintained separately in [CodeDuel-frontend](https://github.com/nglong14/CodeDuel-frontend).
 
 
-https://github.com/user-attachments/assets/6572aa6e-ee60-47d7-ae2c-93df52a441c4
+
+https://github.com/user-attachments/assets/c020c8a8-8a09-4a6f-81f0-2a9632042356
 
 
 ## Run it locally
