@@ -22,6 +22,10 @@ spec:
         - name: migrate
           image: codeduel
           args: ["--role=migrate", "--direction=up"]
+          env:
+            # deploy_env.sh sets "true" once a cutover has stopped the workloads.
+            - name: COORDINATED_CUTOVER
+              value: "false"
           envFrom:
             - configMapRef:
                 name: codeduel-config

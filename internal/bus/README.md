@@ -4,7 +4,7 @@ Open the adapter with `bus.OpenJetStream` and close it when the owning process s
 Reopening the adapter preserves retained messages and the settings and positions
 of existing durables. `JetStreamOptions` sets submission limits when creating
 the shared worker durable. Use `ConfigureWorkQueue` to change those limits on
-an existing durable. Gateway and Match publish jobs here. Judge pulls them and Reaper runs the dead-letter handler. Player notifications still use Redis Pub/Sub.
+an existing durable. Match relays jobs here from the PostgreSQL outbox. Judge pulls them and Reaper runs the dead-letter handler. Player notifications still use Redis Pub/Sub.
 
 | Stream | Subject | Retention |
 | --- | --- | --- |
@@ -14,10 +14,14 @@ an existing durable. Gateway and Match publish jobs here. Judge pulls them and R
 | `SUBMISSION_ADVISORIES` | `$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES.SUBMISSIONS.judge` | Work queue. The `dead-letter` pull durable removes advisories after processing. |
 | `SUBMISSION_DLQ` | `submission.created.v1.dlq` | Limits-based retention for exhausted submissions. |
 
-All streams use file storage and cap retention at 24 hours, 100,000 messages, or
-256 MiB, whichever comes first. Limits-based streams discard the oldest records
-at those bounds; work queues enforce the same bounds and also remove messages on
-acknowledgment. Event publishes
+All streams use file storage. `MATCH_EVENTS`, `USER_EVENTS`, and `SUBMISSION_DLQ`
+expire records after 24 hours and discard the oldest at 100,000 messages or
+256 MiB. `SUBMISSIONS` has the same caps but never expires a job: when full it
+rejects new publishes, which stay in the outbox until capacity returns.
+`SUBMISSION_ADVISORIES` has neither expiry nor caps, because an exhausted job is
+recovered only through its advisory; advisories are bounded by the jobs still
+queued. Opening the adapter applies this to existing streams and keeps their
+messages. Work queues also remove messages on acknowledgment. Event publishes
 use the event ID as `Nats-Msg-Id`. The submission, match, user, and DLQ streams
 deduplicate publishes for ten minutes within each stream. Consumers explicitly
 acknowledge individual deliveries. Submission workers default to a two-minute
@@ -36,11 +40,24 @@ Failed transfers are delayed while the consumer processes other advisories.
 The source stream and sequence form the DLQ publish ID so retries within
 the deduplication window reuse the same record.
 
-Dispatch records the stream sequence and execution attempt in PostgreSQL.
-A duplicate publish returns the same sequence and preserves the original
-attempt. Reaper checks both under a row lock before failing pending or expired
-work. Stale advisories, live claims and completed results are left alone.
-Malformed payloads stay in the DLQ for inspection.
+Admission commits each submission with a row in `submission_outbox`. The Match
+relay publishes it with a stored event ID and, once the broker acknowledges,
+records the stream sequence and execution attempt and removes the row in one
+transaction. A failed publish is retried after `SUBMISSION_DISPATCH_INTERVAL`.
+If the commit fails after the broker accepted the event, the retry reuses the ID:
+JetStream drops it within the deduplication window, and Judge's claim handles a
+later duplicate. A duplicate acknowledgment removes the row without recording a
+sequence.
+
+A delivery proves that the broker accepted the event, so neither Judge nor Reaper
+waits for the relay. The event ID names a dispatch generation. A lease reset
+queues a new one. Judge acknowledges deliveries of superseded generations, and
+its claim records the sequence and attempt if the relay has not. When the current
+generation exhausts its deliveries with nothing recorded and no claim, Reaper
+queues a new generation, which replaces any outbox row. Otherwise it fails pending
+or expired work only when the event ID, stream sequence, and attempt all match.
+Stale advisories, live claims and completed results are left alone. Malformed
+payloads stay in the DLQ for inspection.
 
 Reaper commits infrastructure failures together with one `judge_failure_outbox`
 row per player. Every tick retries due notifications and removes successful
@@ -69,14 +86,13 @@ config:
 flowchart TD
     Players["Players"] -->|"Submit code over WebSocket"| Gateway["Gateway"]
     Gateway -->|"Commit submission"| DB[("PostgreSQL")]
-    DB -->|"Read pending submissions"| Match["Match role"]
+    DB -->|"Read submission outbox"| Match["Match role"]
 
     subgraph JS["NATS JetStream"]
         Jobs["SUBMISSIONS<br/>Work queue"]
         DLQ["Retained dead-letter subject"]
     end
 
-    Gateway -->|"submission.created.v1"| Jobs
     Match -->|"submission.created.v1"| Jobs
     Jobs -->|"One shared durable pull consumer"| Judge["Judge workers"]
     Judge -->|"Claim attempt, load tests, commit verdict"| DB

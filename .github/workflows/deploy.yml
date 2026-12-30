@@ -12,6 +12,11 @@ on:
         description: 'Full release commit SHA (defaults to this commit). Older complete releases can be redeployed.'
         required: false
         type: string
+      coordinated_cutover:
+        description: 'Stop all application pods before migrating (causes downtime; see infra/README.md).'
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   deploy-dev:
@@ -32,6 +37,7 @@ jobs:
       ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
       EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
       IMAGE_TAG: ${{ inputs.image_tag || '' }}
+      COORDINATED_CUTOVER: ${{ inputs.coordinated_cutover || false }}
     outputs:
       image_tag: ${{ steps.deploy.outputs.image_tag }}
     steps:
@@ -90,6 +96,7 @@ jobs:
       ECR_REGISTRY: ${{ vars.ECR_REGISTRY }}
       EKS_CLUSTER_NAME: ${{ vars.EKS_CLUSTER_NAME }}
       IMAGE_TAG: ${{ needs.deploy-dev.outputs.image_tag }}
+      COORDINATED_CUTOVER: ${{ inputs.coordinated_cutover || false }}
     steps:
       - uses: actions/checkout@v7
 

@@ -3,6 +3,8 @@
 # Requires AWS_REGION, ECR_REGISTRY, EKS_CLUSTER_NAME, aws, kubectl, and (for
 # missing dev images only) Docker/buildx. Production never builds images.
 # Usage: deploy_env.sh <dev|prod> [full-commit-sha]
+# COORDINATED_CUTOVER=true stops all application pods before migrating, for
+# releases that old pods cannot run alongside. See infra/README.md.
 set -euo pipefail
 
 ENV_NAME="${1:-}"
@@ -15,6 +17,11 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 IMAGE_TAG="${2:-$(git -C "$ROOT_DIR" rev-parse HEAD)}"
 if [[ ! "$IMAGE_TAG" =~ ^[a-f0-9]{40}$ ]]; then
   echo "Release must be a full, lowercase Git commit SHA." >&2
+  exit 1
+fi
+CUTOVER="${COORDINATED_CUTOVER:-false}"
+if [[ "$CUTOVER" != true && "$CUTOVER" != false ]]; then
+  echo "COORDINATED_CUTOVER must be true or false." >&2
   exit 1
 fi
 : "${AWS_REGION:?Set AWS_REGION}"
@@ -100,6 +107,15 @@ done
 
 OVERLAY_DIR="$("$ROOT_DIR/infra/scripts/render_overlay.sh" \
   "$ENV_NAME" "$ECR_REGISTRY" "$IMAGE_TAG" "$WORK_DIR/render")"
+MIGRATE_JOB="migrate-$IMAGE_TAG"
+if [ "$CUTOVER" = true ]; then
+  # Confirms to the migrate role that old pods are stopped. It needs its own
+  # name: a Job refused during a normal deploy is immutable.
+  sed -i -e "s|^  name: $MIGRATE_JOB\$|  name: $MIGRATE_JOB-cutover|" \
+    -e '/name: COORDINATED_CUTOVER$/{n;s|"false"|"true"|;}' \
+    "$WORK_DIR/render/k8s/base/migrate-job.yaml"
+  MIGRATE_JOB="$MIGRATE_JOB-cutover"
+fi
 kubectl kustomize "$OVERLAY_DIR" > "$WORK_DIR/release.yaml"
 aws eks update-kubeconfig --name "$EKS_CLUSTER_NAME" --region "$AWS_REGION"
 
@@ -112,12 +128,24 @@ kubectl get runtimeclass gvisor > /dev/null
 # image as the workloads. A release-specific Job is never deleted by this path.
 kubectl apply -n "$NAMESPACE" -f "$WORK_DIR/release.yaml" \
   -l app.kubernetes.io/name=configuration
+
+# The release is published, rendered and preflighted before anything stops.
+# A failure from here on leaves the workloads stopped for the operator.
+if [ "$CUTOVER" = true ]; then
+  echo "Coordinated cutover: stopping application workloads in $NAMESPACE."
+  kubectl scale -n "$NAMESPACE" --replicas=0 \
+    deployment/gateway deployment/match deployment/judge deployment/reaper
+  kubectl wait -n "$NAMESPACE" --for=delete pod \
+    -l 'app.kubernetes.io/name in (gateway,match,judge,reaper)' --timeout=180s
+fi
+
 kubectl apply -n "$NAMESPACE" -f "$WORK_DIR/release.yaml" \
   -l app.kubernetes.io/name=migrate
 kubectl wait -n "$NAMESPACE" --for=condition=complete \
-  "job/migrate-$IMAGE_TAG" --timeout=240s
+  "job/$MIGRATE_JOB" --timeout=240s
 
-# Old application pods must remain compatible with the forward migration.
+# Outside a cutover, old application pods must remain compatible with the
+# forward migration. Applying the manifests also restores replica counts.
 kubectl apply -n "$NAMESPACE" -f "$WORK_DIR/release.yaml" \
   -l 'app.kubernetes.io/name!=migrate'
 for deployment in gateway match reaper judge; do

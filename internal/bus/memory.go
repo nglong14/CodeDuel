@@ -103,31 +103,31 @@ func (m *Memory) Advance(delta time.Duration) {
 }
 
 func (m *Memory) Publish(ctx context.Context, subject string, event proto.Event) error {
-	_, err := m.PublishWithSequence(ctx, subject, event)
+	_, _, err := m.PublishWithSequence(ctx, subject, event)
 	return err
 }
 
-func (m *Memory) PublishWithSequence(ctx context.Context, subject string, event proto.Event) (uint64, error) {
+func (m *Memory) PublishWithSequence(ctx context.Context, subject string, event proto.Event) (uint64, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if err := m.check(ctx); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	name, err := publishStream(subject, event)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	stream := m.streams[name]
 	if id := event.EventID(); id != "" {
 		if seen, duplicate := stream.seen[id]; duplicate {
-			return seen.sequence, nil
+			return seen.sequence, true, nil
 		}
 		stream.seen[id] = seenEvent{sequence: stream.sequence + 1, expiry: m.now.Add(dedupWindow)}
 	}
 	stream.sequence++
 	stream.records = append(stream.records, memoryRecord{sequence: stream.sequence, event: copyEvent(event)})
 	m.signal()
-	return stream.sequence, nil
+	return stream.sequence, false, nil
 }
 
 func (m *Memory) Subscribe(ctx context.Context, o SubscriptionOptions) (Receiver, error) {
@@ -255,7 +255,7 @@ func (r *memoryReader) delivery(record memoryRecord, attempt uint64) Delivery {
 		return nil
 	}
 	return Delivery{
-		Subject: record.event.Name, Event: copyEvent(record.event), Attempt: attempt,
+		Subject: record.event.Name, Event: copyEvent(record.event), Attempt: attempt, Sequence: record.sequence,
 		ack:   func(ctx context.Context) error { return settle(ctx, false, 0) },
 		retry: func(ctx context.Context, delay time.Duration) error { return settle(ctx, true, delay) },
 	}

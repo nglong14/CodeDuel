@@ -53,6 +53,8 @@ elif command == "docker":
         sys.exit("Unexpected Docker call")
 elif command == "kubectl":
     if args[0] == "kustomize":
+        job = pathlib.Path(args[1]).parents[1] / "base" / "migrate-job.yaml"
+        pathlib.Path(os.environ["TEST_JOB"]).write_text(job.read_text())
         print("apiVersion: v1\nkind: List\nitems: []")
     if args[0] == "wait" and os.environ.get("MIGRATION_FAIL"):
         sys.exit(1)
@@ -92,6 +94,7 @@ def deployment(tmp_path):
             "TEST_SHA": SHA,
             "TEST_LOG": str(log),
             "TEST_MISSING": str(missing),
+            "TEST_JOB": str(tmp_path / "migrate-job.yaml"),
             "TMPDIR": str(tmp_path),
             **overrides,
         }
@@ -138,6 +141,55 @@ def test_complete_production_release_migrates_before_workload_rollout(deployment
     assert f"job/migrate-{SHA}" in wait
     assert commands.index(applies[1]) < commands.index(wait) < commands.index(applies[2])
     assert not any(command[:2] == ["kubectl", "delete"] for command in commands)
+
+
+def test_coordinated_cutover_stops_old_pods_before_migrating(deployment):
+    result, commands = deployment("prod", COORDINATED_CUTOVER="true")
+    assert result.returncode == 0, result.stderr
+    scale = next(command for command in commands if command[:2] == ["kubectl", "scale"])
+    assert "--replicas=0" in scale
+    assert {f"deployment/{role}" for role in ("gateway", "match", "judge", "reaper")} <= set(scale)
+    stopped = next(command for command in commands if "--for=delete" in command)
+    applies = [command for command in commands if command[:2] == ["kubectl", "apply"]]
+    migrated = next(command for command in commands if f"job/migrate-{SHA}-cutover" in command)
+    order = [applies[0], scale, stopped, applies[1], migrated, applies[2]]
+    assert [commands.index(command) for command in order] == sorted(map(commands.index, order))
+
+
+def test_cutover_is_opt_in_and_rejects_unknown_values(deployment):
+    result, commands = deployment("prod")
+    assert not any(command[:2] == ["kubectl", "scale"] for command in commands)
+    result, commands = deployment("prod", COORDINATED_CUTOVER="1")
+    assert result.returncode != 0
+    assert commands == []
+
+
+@pytest.mark.parametrize("environment", ["dev", "prod"])
+def test_only_a_cutover_confirms_the_migration(deployment, tmp_path, environment):
+    def migration_job(**overrides):
+        result, commands = deployment(environment, **overrides)
+        assert result.returncode == 0, result.stderr
+        job = yaml.safe_load((tmp_path / "migrate-job.yaml").read_text())
+        env = job["spec"]["template"]["spec"]["containers"][0]["env"]
+        waited = next(command for command in commands if "--for=condition=complete" in command)
+        assert f"job/{job['metadata']['name']}" in waited
+        return job["metadata"]["name"], env
+
+    assert migration_job() == (
+        f"migrate-{SHA}", [{"name": "COORDINATED_CUTOVER", "value": "false"}],
+    )
+    assert migration_job(COORDINATED_CUTOVER="true") == (
+        f"migrate-{SHA}-cutover", [{"name": "COORDINATED_CUTOVER", "value": "true"}],
+    )
+
+
+def test_a_push_to_main_deploys_without_cutover():
+    deploy = yaml.safe_load((ROOT / ".github/workflows/deploy.yml").read_text())
+    triggers = deploy[True]  # YAML 1.1 reads the `on` key as a boolean
+    assert triggers["push"]["branches"] == ["main"]
+    assert triggers["workflow_dispatch"]["inputs"]["coordinated_cutover"]["default"] is False
+    for job in deploy["jobs"].values():
+        assert job["env"]["COORDINATED_CUTOVER"] == "${{ inputs.coordinated_cutover || false }}"
 
 
 def test_migration_failure_prevents_workload_apply_and_rollout(deployment):
@@ -187,6 +239,7 @@ def test_rendered_release_has_exact_migration_configuration_and_single_ownership
     container = job["spec"]["template"]["spec"]["containers"][0]
     assert container["image"] == f"{REGISTRY}/codeduel:{SHA}"
     assert container["envFrom"][0]["configMapRef"]["name"] == config["metadata"]["name"]
+    assert container["env"] == [{"name": "COORDINATED_CUTOVER", "value": "false"}]
     for language in ("PYTHON", "CPP", "JAVA"):
         assert config["data"][f"JUDGE_{language}_IMAGE"] == f"{REGISTRY}/sandbox-{language.lower()}:{SHA}"
     for item in resources:

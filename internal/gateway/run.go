@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -32,16 +31,7 @@ var upgrader = websocket.Upgrader{
 
 func Run(ctx context.Context, deps *app.Dependencies) error {
 	registry := NewRegistry()
-	dispatcher, err := submission.NewDispatcher(
-		deps.Postgres,
-		deps.Bus,
-		deps.Config.Match.SubmissionReenqueueAfter,
-		submission.DefaultDispatchBatchSize,
-	)
-	if err != nil {
-		return fmt.Errorf("initialize submission dispatcher: %w", err)
-	}
-	service := submission.NewServiceWithDispatcher(deps.Postgres, dispatcher)
+	service := submission.NewService(deps.Postgres)
 	srv := &http.Server{
 		Addr:              deps.Config.Gateway.Addr,
 		Handler:           newHandlerWithSubmission(ctx, deps, registry, service.Accept, redisx.SubscribeUser(deps.Redis)),

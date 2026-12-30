@@ -78,18 +78,18 @@ func testTransport(t *testing.T, b testBus, expireWork func()) {
 	}
 
 	work := submissionEvent(t)
-	seq, err := b.PublishWithSequence(ctx, work.Name, work)
-	if err != nil || seq == 0 {
-		t.Fatalf("publish sequence %d: %v", seq, err)
+	seq, duplicate, err := b.PublishWithSequence(ctx, work.Name, work)
+	if err != nil || seq == 0 || duplicate {
+		t.Fatalf("publish sequence %d, duplicate %t: %v", seq, duplicate, err)
 	}
-	duplicate, err := b.PublishWithSequence(ctx, work.Name, work)
-	if err != nil || duplicate != seq {
-		t.Fatalf("duplicate sequence %d, want %d: %v", duplicate, seq, err)
+	again, duplicate, err := b.PublishWithSequence(ctx, work.Name, work)
+	if err != nil || again != seq || !duplicate {
+		t.Fatalf("republish sequence %d, duplicate %t, want %d: %v", again, duplicate, seq, err)
 	}
 	firstWorker, secondWorker := b.Worker(), b.Worker()
 	first := receive(t, firstWorker)
-	if first.Attempt != 1 {
-		t.Fatalf("first attempt: %d", first.Attempt)
+	if first.Attempt != 1 || first.Sequence != seq {
+		t.Fatalf("first delivery: attempt %d, sequence %d, want 1 and %d", first.Attempt, first.Sequence, seq)
 	}
 	if err := first.Retry(ctx); err != nil {
 		t.Fatal(err)

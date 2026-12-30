@@ -8,12 +8,12 @@ import (
 	"github.com/nglong14/CodeDuel/internal/submission"
 )
 
-func runSubmissionDispatcher(ctx context.Context, logger *slog.Logger, dispatcher *submission.Dispatcher, interval time.Duration) error {
+func runSubmissionRelay(ctx context.Context, logger *slog.Logger, relay *submission.Relay, interval time.Duration) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if count, err := dispatcher.DispatchPending(ctx); err != nil {
+		if count, err := relay.DispatchPending(ctx); err != nil {
 			logger.Warn("dispatch pending submissions failed", "err", err)
 		} else if count > 0 {
 			logger.Info("dispatched pending submissions", "count", count)

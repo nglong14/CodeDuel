@@ -69,7 +69,7 @@ Stop services with `make down-judge` followed by `make down` to preserve databas
 
 1. Start the stack and play a duel using the steps above. For the seeded Two Sum problem, a Python solution reads `n` and the target on the first line, then the numbers on the second line, and prints the matching zero-based indices in ascending order.
 2. Open Grafana at `http://127.0.0.1:3000` and sign in with the local default `admin` / `admin`. In Explore, select Prometheus and query `up{job=~"gateway|match|judge|reaper"}`. All four values should be `1`. After the duel, check `codeduel_submissions_accepted_total`, `codeduel_matches_created_total`, and `codeduel_judge_execution_duration_seconds_count`.
-3. In Explore, select Tempo and search for service `codeduel-gateway` and span `gateway.submit_code`. Open the submission trace and check for `submission.enqueue`, `judge.execute`, `judge.result.publish`, and `gateway.result.enqueue`. Match creation and delayed dispatch from PostgreSQL start separate traces. Use the submission ID on the spans to find a delayed dispatch.
+3. In Explore, select Tempo and search for service `codeduel-gateway` and span `gateway.submit_code`. Open the submission trace and check for `submission.enqueue`, `judge.execute`, `judge.result.publish`, and `gateway.result.enqueue`. Match creation starts a separate trace, as does the new event Reaper queues when it resets an expired lease. Use the submission ID on the spans to find one.
 4. Copy the trace ID and query Loki with `{service_name="codeduel-judge"} | trace_id="<trace-id>"`. Pad the ID on the left with zeros if Tempo displays fewer than 32 hex characters. Look for `submission completed` for the successful submission.
 
 For a host-run role, set `CODEDUEL_METRICS_ADDR=127.0.0.1:9464` and choose a distinct port for each additional role. Use `curl http://127.0.0.1:9464/metrics` for a local scrape check. To send telemetry to the Compose backends, set `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=http://127.0.0.1:4318/v1/traces` and `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=http://127.0.0.1:3100/otlp/v1/logs`. Each setting enables its own signal. The bundled Prometheus targets are the Compose services.
@@ -96,7 +96,7 @@ The single `codeduel` binary selects a role with `--role=`.
 | Role | Job |
 | --- | --- |
 | `gateway` | REST auth/readiness endpoints, player WebSockets, JWT validation, presence, and event fan-out. |
-| `match` | Pairs the two oldest live players, creates matches, and dispatches durable pending submissions to JetStream. |
+| `match` | Pairs the two oldest live players, creates matches, and relays submission events from the PostgreSQL outbox to JetStream. |
 | `judge` | Claims submissions, executes Python, C++, or Java in a sandbox, and persists verdicts and winners. Docker is the local default; a Kubernetes Job executor is also implemented (see deployment caveat below). |
 | `reaper` | Routes exhausted jobs to the dead-letter stream, recovers expired submission leases, enforces retry limits, and finishes expired matches. |
 | `migrate` | Applies embedded SQL migrations. |
@@ -109,7 +109,7 @@ Diagram source: [Eraser](https://app.eraser.io/workspace/QuL5MAUh4xotoI8tQm1w?di
 
 1. Players send `join_queue` over WebSocket.
 2. Match creates an active match and sends `match_start` to both players.
-3. Players send `submit_code` with a match ID, request UUID, language, and source. Gateway validates membership and the deadline, stores the submission in PostgreSQL, and attempts immediate dispatch to the JetStream `SUBMISSIONS` work queue. Match periodically dispatches pending submissions if that attempt fails.
+3. Players send `submit_code` with a match ID, request UUID, language, and source. Gateway validates membership and the deadline and stores the submission and its event in PostgreSQL in one transaction. Match publishes the event to the JetStream `SUBMISSIONS` work queue within `SUBMISSION_DISPATCH_INTERVAL` (five seconds by default), and retries until the broker accepts it.
 4. Judge claims the submission with a leased attempt token and runs the authoritative code and tests from PostgreSQL.
 5. The first full-pass result to claim an active match atomically establishes its winner. JetStream redelivers unacknowledged jobs. Reaper resets expired leases or marks the submission failed at the execution attempt limit.
 6. At the deadline, new submissions are rejected. Once pending/running submissions have settled, Reaper compares each player's best completed tests-passed score, awarding the match to the higher score or declaring a draw on equal scores.
@@ -163,8 +163,10 @@ See [.env.example](.env.example) for application settings. The host defaults use
 
 - `APP_ENV` accepts `development`, `test`, or `production`.
 - All application roles in one environment need the same JetStream-enabled `NATS_URL`. Give each environment its own NATS account or server because stream and consumer names are shared. For Pulumi deployments, provide a reachable broker with `pulumi config set --secret nats_url` in the environment stack. The stack does not provision NATS.
+- Match publishes at most 32 submission events per `SUBMISSION_DISPATCH_INTERVAL` in each replica. `codeduel_submission_outbox_backlog` and `codeduel_submission_outbox_oldest_age_seconds` show events waiting for the broker.
 - `SUBMISSION_ACK_WAIT` defaults to two minutes and must exceed `JUDGE_ATTEMPT_LEASE`. It applies when creating the shared Judge consumer. Existing durables keep their limits. Startup checks their actual acknowledgment windows and requires a finite delivery limit. Reaper moves jobs that exhaust the broker delivery limit (five by default) to `SUBMISSION_DLQ` and marks pending or expired submissions as infrastructure failures. See [JetStream operations](internal/bus/README.md).
-- Before switching an existing installation, pause submissions and drain the old Redis judge stream with the old workers. Apply migration `000012_judge_delivery` before deploying all four roles together. Drain `judge_failure_outbox` before rolling back the migration. Match can recover pending PostgreSQL rows, but the new workers cannot replay Redis entries for completed submissions.
+- Before switching an existing installation, pause submissions and drain the old Redis judge stream with the old workers. Apply migration `000012_judge_delivery` before deploying all four roles together. Drain `judge_failure_outbox` before rolling back the migration. Migration `000013_submission_outbox` recovers pending PostgreSQL rows, but the new workers cannot replay Redis entries for completed submissions.
+- Upgrading a running installation across `000013_submission_outbox` requires stopping Gateway, Match, Judge, and Reaper, migrating, then starting the new release. The `migrate` role refuses to apply it to an existing database unless `COORDINATED_CUTOVER=true` confirms those roles are stopped. With Compose, run `make down-judge` and `make down`, then `COORDINATED_CUTOVER=true make up` and `make up-judge`. For Kubernetes, follow the [coordinated cutover](infra/README.md#coordinated-cutover-submission-outbox-migration-000013).
 - `REDIS_URL` takes precedence over `REDIS_ADDR`; `redis://` supports credentials/database selection and `rediss://` enables TLS.
 - `AUTH_TOKEN_TTL` defaults to `24h`, and `MATCH_DURATION` to `10m`.
 - `JUDGE_*` controls executor selection, concurrency, images, resource limits, and execution timeouts. `REAPER_*` controls recovery intervals and retry limits.
@@ -233,4 +235,4 @@ CI runs Go lint/build/race-enabled unit tests, builds sandbox images, validates 
 
 ## Current boundaries
 
-No rating system, spectators, or replay yet. The browser client lives in the separate [CodeDuel-frontend](https://github.com/nglong14/CodeDuel-frontend) repository, not under this backend's build or CI. Matchmaking is FIFO, and problem selection currently always picks the oldest problem (the migrations seed Two Sum). Player notifications use Redis Pub/Sub without a durable client replay log. JetStream retains judge work until acknowledgment or the stream retention limit. Application-level rate limiting is not implemented, so public exposure needs abuse protection.
+No rating system, spectators, or replay yet. The browser client lives in the separate [CodeDuel-frontend](https://github.com/nglong14/CodeDuel-frontend) repository, not under this backend's build or CI. Matchmaking is FIFO, and problem selection currently always picks the oldest problem (the migrations seed Two Sum). Player notifications use Redis Pub/Sub without a durable client replay log. JetStream retains judge work until acknowledgment; at its count or size limit, new submissions wait in the PostgreSQL outbox. Application-level rate limiting is not implemented, so public exposure needs abuse protection.

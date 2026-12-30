@@ -110,13 +110,17 @@ func (s *judgeService) processJob(ctx context.Context, job bus.Delivery) (result
 	}()
 
 	attemptToken := uuid.New()
-	claim, err := s.store.Claim(ctx, id, attemptToken, s.lease)
+	claim, err := s.store.Claim(ctx, id, deliveredEvent{ID: job.Event.EventID(), Sequence: job.Sequence}, attemptToken, s.lease)
 	if err != nil {
 		return fmt.Errorf("claim submission %s: %w", id, err)
 	}
 	switch claim.Kind {
 	case claimMissing:
 		s.logger.Warn("discard judge job for missing submission", "delivery_attempt", job.Attempt, "submission_id", id)
+		return job.Ack(ctx)
+	case claimSuperseded:
+		s.logger.Info("discard superseded judge delivery",
+			"delivery_attempt", job.Attempt, "submission_id", id, "event_id", job.Event.EventID())
 		return job.Ack(ctx)
 	case claimRunning:
 		s.logger.Info("defer judge delivery owned by live attempt",

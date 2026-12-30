@@ -12,6 +12,7 @@ import (
 
 	"github.com/nglong14/CodeDuel/internal/bus"
 	"github.com/nglong14/CodeDuel/internal/proto"
+	"github.com/nglong14/CodeDuel/internal/submission"
 	"github.com/nglong14/CodeDuel/internal/telemetry"
 )
 
@@ -44,10 +45,12 @@ func (s *service) reclaimLeases(ctx context.Context, conn *pgxpool.Conn) error {
 				continue
 			}
 			if _, err := tx.Exec(ctx, `
-				UPDATE submissions SET status = 'pending', attempt_token = NULL,
-				    lease_until = NULL, last_enqueued_at = NULL
+				UPDATE submissions SET status = 'pending', attempt_token = NULL, lease_until = NULL
 				WHERE id = $1
 			`, lease.ID); err != nil {
+				return err
+			}
+			if err := submission.Enqueue(ctx, tx, lease.ID, uuid.New()); err != nil {
 				return err
 			}
 			reset++
@@ -65,9 +68,7 @@ func (s *service) reclaimLeases(ctx context.Context, conn *pgxpool.Conn) error {
 	return nil
 }
 
-// Only the latest stored message can exhaust a submission. A lease reset
-// advances attempts relative to the original dispatch, even if a subsequent
-// publish is deduplicated and returns the same stream sequence.
+// Only the current generation's recorded message can exhaust a submission.
 func (s *service) handleDeadLetter(ctx context.Context, event proto.Event) error {
 	data, err := proto.DecodeSubmissionCreatedV1(event)
 	if err != nil {
@@ -80,20 +81,39 @@ func (s *service) handleDeadLetter(ctx context.Context, event proto.Event) error
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var id uuid.UUID
+		var dispatchID uuid.NullUUID
+		var unrecorded, exhausted bool
 		err := tx.QueryRow(ctx, `
-			SELECT id FROM submissions
-			WHERE id = $1 AND judge_sequence = $2 AND (
+			SELECT id, dispatch_event_id, status = 'pending' AND judge_sequence IS NULL, COALESCE(judge_sequence = $2 AND (
 			  (status = 'pending' AND attempts = judge_dispatch_attempt) OR
 			  (status = 'running' AND attempts = judge_dispatch_attempt + 1
 			   AND (lease_until IS NULL OR lease_until <= clock_timestamp()))
-			)
+			), false)
+			FROM submissions
+			WHERE id = $1
 			FOR UPDATE
-		`, data.SubmissionID, seq).Scan(&id)
+		`, data.SubmissionID, seq).Scan(&id, &dispatchID, &unrecorded, &exhausted)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("lock exhausted submission: %w", err)
+		}
+		if dispatchID.Valid {
+			if dispatchID.UUID.String() != event.EventID() {
+				return nil
+			}
+			// The broker accepted this generation, but no worker claimed it and the
+			// relay did not record it. Waiting for the relay can deadlock: this
+			// message may be what keeps the work stream full.
+			if unrecorded {
+				s.logger.WarnContext(ctx, "requeue exhausted submission with unrecorded publication",
+					"submission_id", id, "event_id", event.EventID())
+				return submission.Enqueue(ctx, tx, id, uuid.New())
+			}
+		}
+		if !exhausted {
+			return nil
 		}
 		return failSubmission(ctx, tx, id)
 	})

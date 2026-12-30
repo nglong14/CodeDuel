@@ -30,9 +30,11 @@ type Publisher interface {
 	Publish(ctx context.Context, subject string, event proto.Event) error
 }
 
-// SequencedPublisher identifies the stored record, including on a duplicate publish.
+// SequencedPublisher identifies the stored record. duplicate reports that the
+// broker had already accepted this event ID, so the record may have been
+// delivered since then.
 type SequencedPublisher interface {
-	PublishWithSequence(context.Context, string, proto.Event) (uint64, error)
+	PublishWithSequence(context.Context, string, proto.Event) (sequence uint64, duplicate bool, err error)
 }
 
 // Subscriber opens independent durable readers of retained events.
@@ -60,6 +62,8 @@ type Delivery struct {
 	Subject string
 	Event   proto.Event
 	Attempt uint64
+	// Sequence is the event's position in its stream.
+	Sequence uint64
 
 	ack   func(context.Context) error
 	retry func(context.Context, time.Duration) error

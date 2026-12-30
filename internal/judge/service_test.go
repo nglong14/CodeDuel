@@ -45,6 +45,12 @@ func TestProcessJobClaimHandling(t *testing.T) {
 			wantClaim: 1,
 		},
 		{
+			name:      "superseded generation",
+			claim:     claimResult{Kind: claimSuperseded},
+			wantClaim: 1,
+			wantAck:   true,
+		},
+		{
 			name:        "completed duplicate",
 			claim:       claimResult{Kind: claimCompleted, Completed: completed},
 			wantClaim:   1,
@@ -264,7 +270,7 @@ type fakeSubmissionStore struct {
 	terminal      terminalResult
 }
 
-func (s *fakeSubmissionStore) Claim(context.Context, uuid.UUID, uuid.UUID, time.Duration) (claimResult, error) {
+func (s *fakeSubmissionStore) Claim(context.Context, uuid.UUID, deliveredEvent, uuid.UUID, time.Duration) (claimResult, error) {
 	s.claimCalls++
 	return s.claim, s.claimErr
 }
