@@ -14,15 +14,21 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 	if deps.Config.Match.Duration.Milliseconds() <= 0 {
 		return fmt.Errorf("match duration must be at least one millisecond")
 	}
-	dispatcher, err := submission.NewDispatcher(
+	relay, err := submission.NewRelay(
+		deps.Logger,
 		deps.Postgres,
 		deps.Bus,
-		deps.Config.Match.SubmissionReenqueueAfter,
+		deps.Config.Match.SubmissionDispatchInterval,
 		submission.DefaultDispatchBatchSize,
 	)
 	if err != nil {
 		return err
 	}
+	backlog, err := submission.ObserveBacklog(deps.Postgres)
+	if err != nil {
+		return fmt.Errorf("observe submission backlog: %w", err)
+	}
+	defer func() { _ = backlog.Unregister() }()
 	queue := redisx.NewQueue(deps.Redis, redisx.DefaultScanLimit)
 	service, err := newService(
 		deps.Logger,
@@ -42,15 +48,15 @@ func Run(ctx context.Context, deps *app.Dependencies) error {
 	)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	dispatchDone := make(chan error, 1)
+	relayDone := make(chan error, 1)
 	go func() {
-		dispatchDone <- runSubmissionDispatcher(runCtx, deps.Logger, dispatcher, deps.Config.Match.SubmissionDispatchInterval)
+		relayDone <- runSubmissionRelay(runCtx, deps.Logger, relay, deps.Config.Match.SubmissionDispatchInterval)
 	}()
 	err = service.run(runCtx)
 	cancel()
-	dispatchErr := <-dispatchDone
-	if err == nil && dispatchErr != nil && !errors.Is(dispatchErr, context.Canceled) {
-		err = dispatchErr
+	relayErr := <-relayDone
+	if err == nil && relayErr != nil && !errors.Is(relayErr, context.Canceled) {
+		err = relayErr
 	}
 	deps.Logger.Info("shutting down")
 	return err

@@ -234,7 +234,9 @@ type concurrentTestStore struct{}
 
 func (concurrentTestStore) Claim(
 	_ context.Context,
-	submissionID, attemptToken uuid.UUID,
+	submissionID uuid.UUID,
+	_ deliveredEvent,
+	attemptToken uuid.UUID,
 	_ time.Duration,
 ) (claimResult, error) {
 	claimed := testClaimedSubmission()

@@ -67,6 +67,12 @@ var (
 	_ WorkQueue  = (*JetStream)(nil)
 )
 
+// OpenIsolatedJetStream prefixes every stream and subject with namespace, so
+// that tests can share a broker.
+func OpenIsolatedJetStream(ctx context.Context, url string, options JetStreamOptions, namespace string) (*JetStream, error) {
+	return openJetStream(ctx, url, options, namespace)
+}
+
 // OpenJetStream connects to NATS and provisions the CodeDuel streams and shared
 // consumers. Options set the submission limits when creating the durable.
 // Reopening binds to the existing consumers and preserves their settings.
@@ -86,7 +92,8 @@ func openJetStream(ctx context.Context, url string, options JetStreamOptions, na
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = min(timeout, time.Until(deadline))
 	}
-	conn, err := nats.Connect(url, nats.Timeout(timeout))
+	// The default gives up after about two minutes and never reconnects.
+	conn, err := nats.Connect(url, nats.Timeout(timeout), nats.MaxReconnects(-1))
 	if err != nil {
 		return nil, fmt.Errorf("connect to NATS: %w", err)
 	}
@@ -138,18 +145,23 @@ func (b *JetStream) provision(ctx context.Context, options JetStreamOptions) err
 	}
 	configs := []jetstream.StreamConfig{
 		{
+			// Queued jobs never expire, and an exhausted one is only recovered
+			// through its advisory, so advisories are never aged out or dropped.
+			// The retained jobs they refer to bound their number.
 			Name: b.stream(advisoryStream), Subjects: []string{b.advisorySubject()},
 			Storage: jetstream.FileStorage, Retention: jetstream.WorkQueuePolicy,
-			MaxAge: streamMaxAge, MaxMsgs: streamMaxMsgs, MaxBytes: streamMaxBytes,
+			MaxMsgs: -1, MaxBytes: -1,
 		},
 		limitsStream(deadLetterStream, SubmissionDeadLetterSubject),
 		limitsStream(MatchEvents, proto.EventMatchCreatedV1),
 		limitsStream(UserEvents, proto.EventJudgeCompletedV1),
 		{
+			// Queued jobs never expire. A full stream rejects publishes, which
+			// stay in the submission outbox until capacity returns.
 			Name: b.stream(Submissions), Subjects: []string{b.subject(proto.EventSubmissionCreatedV1)},
 			Storage: jetstream.FileStorage, Retention: jetstream.WorkQueuePolicy,
-			MaxAge: streamMaxAge, MaxMsgs: streamMaxMsgs, MaxBytes: streamMaxBytes,
-			Duplicates: dedupWindow,
+			MaxMsgs: streamMaxMsgs, MaxBytes: streamMaxBytes,
+			Discard: jetstream.DiscardNew, Duplicates: dedupWindow,
 		},
 	}
 	for _, config := range configs {
@@ -228,17 +240,17 @@ func (b *JetStream) ConfigureWorkQueue(ctx context.Context, options JetStreamOpt
 }
 
 func (b *JetStream) Publish(ctx context.Context, subject string, event proto.Event) error {
-	_, err := b.PublishWithSequence(ctx, subject, event)
+	_, _, err := b.PublishWithSequence(ctx, subject, event)
 	return err
 }
 
-func (b *JetStream) PublishWithSequence(ctx context.Context, subject string, event proto.Event) (uint64, error) {
+func (b *JetStream) PublishWithSequence(ctx context.Context, subject string, event proto.Event) (uint64, bool, error) {
 	if err := b.check(ctx); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	stream, err := publishStream(subject, event)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	msg := nats.NewMsg(b.subject(subject))
 	msg.Data = event.Payload
@@ -249,9 +261,9 @@ func (b *JetStream) PublishWithSequence(ctx context.Context, subject string, eve
 	}
 	ack, err := b.js.PublishMsg(ctx, msg, jetstream.WithExpectStream(b.stream(stream)))
 	if err != nil {
-		return 0, fmt.Errorf("publish %s: %w", subject, err)
+		return 0, false, fmt.Errorf("publish %s: %w", subject, err)
 	}
-	return ack.Sequence, nil
+	return ack.Sequence, ack.Duplicate, nil
 }
 
 func (b *JetStream) Subscribe(ctx context.Context, o SubscriptionOptions) (Receiver, error) {
@@ -322,7 +334,7 @@ func (r jetStreamReceiver) Receive(ctx context.Context) (Delivery, error) {
 	}
 	event := proto.Event{Name: subject, Payload: msg.Data(), Metadata: readEventHeaders(msg.Headers())}
 	return Delivery{
-		Subject: subject, Event: event, Attempt: meta.NumDelivered,
+		Subject: subject, Event: event, Attempt: meta.NumDelivered, Sequence: meta.Sequence.Stream,
 		ack: func(ctx context.Context) error {
 			if err := r.bus.check(ctx); err != nil {
 				return err

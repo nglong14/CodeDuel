@@ -32,19 +32,14 @@ type Request struct {
 }
 
 type Service struct {
-	db         *pgxpool.Pool
-	dispatcher immediateDispatcher
+	db *pgxpool.Pool
 }
 
 func NewService(db *pgxpool.Pool) *Service {
 	return &Service{db: db}
 }
 
-func NewServiceWithDispatcher(db *pgxpool.Pool, dispatcher immediateDispatcher) *Service {
-	return &Service{db: db, dispatcher: dispatcher}
-}
-
-// Accept records a pending submission after applying membership and deadline rules.
+// Accept records a pending submission and its outbox event after applying membership and deadline rules.
 func (s *Service) Accept(ctx context.Context, request Request) (uuid.UUID, error) {
 	if s == nil || s.db == nil || !request.valid() {
 		return uuid.Nil, ErrInvalidRequest
@@ -108,21 +103,21 @@ func (s *Service) Accept(ctx context.Context, request Request) (uuid.UUID, error
 		return uuid.Nil, ErrDeadlinePassed
 	}
 
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO submissions (match_id, player_id, request_id, language, code)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id
-	`, request.MatchID, request.PlayerID, request.RequestID, request.Language, request.Code).Scan(&id); err != nil {
+	id = uuid.New()
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO submissions (id, match_id, player_id, request_id, language, code)
+		VALUES ($1, $2, $3, $4, $5, $6)
+	`, id, request.MatchID, request.PlayerID, request.RequestID, request.Language, request.Code); err != nil {
 		return uuid.Nil, fmt.Errorf("insert submission: %w", err)
+	}
+	// The submission ID identifies its first dispatch generation.
+	if err := Enqueue(ctx, tx, id, id); err != nil {
+		return uuid.Nil, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return uuid.Nil, fmt.Errorf("commit submission: %w", err)
 	}
 	telemetry.SubmissionsAccepted.Add(ctx, 1)
-	if s.dispatcher != nil {
-		// The submission is durable even when Redis is unavailable; Match will recover it.
-		_ = s.dispatcher.Dispatch(ctx, id)
-	}
 	return id, nil
 }
 

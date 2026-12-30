@@ -38,7 +38,6 @@ type RedisConfig struct {
 type MatchConfig struct {
 	Duration                   time.Duration
 	SubmissionDispatchInterval time.Duration
-	SubmissionReenqueueAfter   time.Duration
 }
 
 type LogConfig struct {
@@ -171,10 +170,6 @@ func Load() (*Config, error) {
 	if err != nil || dispatchInterval <= 0 {
 		return nil, fmt.Errorf("parse SUBMISSION_DISPATCH_INTERVAL: must be a positive duration")
 	}
-	reenqueueAfter, err := time.ParseDuration(envOr("SUBMISSION_REENQUEUE_AFTER", "30s"))
-	if err != nil || reenqueueAfter <= 0 {
-		return nil, fmt.Errorf("parse SUBMISSION_REENQUEUE_AFTER: must be a positive duration")
-	}
 	authTokenTTL, err := positiveDuration("AUTH_TOKEN_TTL", "24h")
 	if err != nil {
 		return nil, err
@@ -212,7 +207,6 @@ func Load() (*Config, error) {
 		Match: MatchConfig{
 			Duration:                   matchDuration,
 			SubmissionDispatchInterval: dispatchInterval,
-			SubmissionReenqueueAfter:   reenqueueAfter,
 		},
 		Log: LogConfig{
 			Level:  strings.ToLower(envOr("LOG_LEVEL", "info")),

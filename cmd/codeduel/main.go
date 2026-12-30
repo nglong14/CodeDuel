@@ -68,7 +68,8 @@ func run(roleName, direction string) error {
 	}()
 	logger = telemetry.Logger(logger)
 
-	deps, err := app.NewDependencies(ctx, cfg, logger)
+	// Gateway only writes the submission outbox; Match publishes it.
+	deps, err := app.NewDependencies(ctx, cfg, logger, roleName != "gateway")
 	if err != nil {
 		return fmt.Errorf("initialize dependencies: %w", err)
 	}
@@ -97,6 +98,9 @@ func run(roleName, direction string) error {
 func runMigrate(ctx context.Context, cfg *config.Config, logger *slog.Logger, direction string) error {
 	switch direction {
 	case "up":
+		if err := infrastructure.CheckCutover(cfg.Postgres.DSN, os.Getenv("COORDINATED_CUTOVER")); err != nil {
+			return fmt.Errorf("check cutover: %w", err)
+		}
 		if err := infrastructure.MigrateUp(ctx, cfg.Postgres.DSN); err != nil {
 			return fmt.Errorf("migrate up: %w", err)
 		}

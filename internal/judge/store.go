@@ -23,6 +23,7 @@ const (
 	claimRunning
 	claimExpired
 	claimMissing
+	claimSuperseded
 )
 
 type claimedSubmission struct {
@@ -76,8 +77,14 @@ type completionResult struct {
 	Completed completedSubmission
 }
 
+// deliveredEvent identifies the broker record behind a claim.
+type deliveredEvent struct {
+	ID       string
+	Sequence uint64
+}
+
 type submissionStore interface {
-	Claim(context.Context, uuid.UUID, uuid.UUID, time.Duration) (claimResult, error)
+	Claim(ctx context.Context, submissionID uuid.UUID, delivered deliveredEvent, attemptToken uuid.UUID, lease time.Duration) (claimResult, error)
 	Complete(context.Context, claimedSubmission, terminalResult) (completionResult, error)
 }
 
@@ -95,6 +102,7 @@ func newPostgresStore(db *pgxpool.Pool) (*postgresStore, error) {
 func (s *postgresStore) Claim(
 	ctx context.Context,
 	submissionID uuid.UUID,
+	delivered deliveredEvent,
 	attemptToken uuid.UUID,
 	lease time.Duration,
 ) (claimResult, error) {
@@ -122,12 +130,13 @@ func (s *postgresStore) Claim(
 		failureKind   *string
 		testsPassed   int
 		winnerID      uuid.NullUUID
+		dispatchID    uuid.NullUUID
 		now           time.Time
 	)
 	err = tx.QueryRow(ctx, `
 		SELECT s.status, s.match_id, s.player_id, m.problem_id, s.request_id, s.language, s.code,
 		       p.test_cases, s.attempt_token, s.lease_until, s.result,
-		       s.failure_kind, s.tests_passed, m.winner_id, clock_timestamp()
+		       s.failure_kind, s.tests_passed, m.winner_id, s.dispatch_event_id, clock_timestamp()
 		FROM submissions s
 		JOIN matches m ON m.id = s.match_id
 		JOIN problems p ON p.id = m.problem_id
@@ -148,6 +157,7 @@ func (s *postgresStore) Claim(
 		&failureKind,
 		&testsPassed,
 		&winnerID,
+		&dispatchID,
 		&now,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -155,6 +165,11 @@ func (s *postgresStore) Claim(
 	}
 	if err != nil {
 		return claimResult{}, fmt.Errorf("lock submission: %w", err)
+	}
+
+	// Work published before the outbox has no generation to check.
+	if dispatchID.Valid && delivered.ID != dispatchID.UUID.String() {
+		return claimResult{Kind: claimSuperseded}, nil
 	}
 
 	switch status {
@@ -225,9 +240,14 @@ func (s *postgresStore) Claim(
 		SET status = 'running',
 		    attempts = attempts + 1,
 		    attempt_token = $2,
-		    lease_until = clock_timestamp() + ($3 * interval '1 microsecond')
+		    lease_until = clock_timestamp() + ($3 * interval '1 microsecond'),
+		    -- A delivery proves the broker accepted this generation, even when the
+		    -- relay has not recorded it. The relay drops the leftover outbox row.
+		    judge_sequence = COALESCE(judge_sequence, $4),
+		    judge_dispatch_attempt = COALESCE(judge_dispatch_attempt, attempts),
+		    last_enqueued_at = COALESCE(last_enqueued_at, clock_timestamp())
 		WHERE id = $1 AND status = 'pending'
-	`, submissionID, attemptToken, lease.Microseconds()); err != nil {
+	`, submissionID, attemptToken, lease.Microseconds(), int64(delivered.Sequence)); err != nil {
 		return claimResult{}, fmt.Errorf("mark submission running: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {

@@ -13,6 +13,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/nglong14/CodeDuel/internal/proto"
 )
 
 func TestSubmissionLifecycleMigrationBackfillsAndRollsBack(t *testing.T) {
@@ -339,6 +341,149 @@ func databaseDSN(t *testing.T, admin *pgxpool.Pool, database string) string {
 	}
 	testURL.Path = "/" + database
 	return testURL.String()
+}
+
+func TestSubmissionOutboxMigrationBackfillsPendingWork(t *testing.T) {
+	if os.Getenv("CODEDUEL_INTEGRATION") != "1" {
+		t.Skip("set CODEDUEL_INTEGRATION=1 to run integration tests")
+	}
+	ctx := context.Background()
+	admin, database := newAdminPoolAndDatabase(t)
+	t.Cleanup(func() {
+		_, _ = admin.Exec(context.Background(), "DROP DATABASE "+database+" WITH (FORCE)")
+		admin.Close()
+	})
+	testDSN := databaseDSN(t, admin, database)
+	migrateTo := func(version uint) {
+		t.Helper()
+		m, err := newMigrator(testDSN)
+		if err != nil {
+			t.Fatalf("create migrator: %v", err)
+		}
+		defer func() { _, _ = m.Close() }()
+		if err := m.Migrate(version); err != nil {
+			t.Fatalf("migrate to version %d: %v", version, err)
+		}
+	}
+	migrateTo(12)
+	pool, err := pgxpool.New(ctx, testDSN)
+	if err != nil {
+		t.Fatalf("open legacy database: %v", err)
+	}
+	defer pool.Close()
+
+	playerID, matchID := uuid.New(), uuid.New()
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, email, display_name) VALUES ($1, 'outbox@migrate.test', 'outbox')`, playerID); err != nil {
+		t.Fatalf("insert player: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO matches (id, problem_id, deadline)
+		SELECT $1, id, now() + interval '1 hour' FROM problems ORDER BY created_at, id LIMIT 1
+	`, matchID); err != nil {
+		t.Fatalf("insert match: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO match_players (match_id, user_id, slot) VALUES ($1, $2, 1)`, matchID, playerID); err != nil {
+		t.Fatalf("insert match player: %v", err)
+	}
+	insert := func(columns, values string) uuid.UUID {
+		t.Helper()
+		id := uuid.New()
+		if _, err := pool.Exec(ctx, `
+			INSERT INTO submissions (id, match_id, player_id, request_id, language, code`+columns+`)
+			VALUES ($1, $2, $3, $1, 'python', 'print(1)'`+values+`)
+		`, id, matchID, playerID); err != nil {
+			t.Fatalf("insert legacy submission: %v", err)
+		}
+		return id
+	}
+	marked := ", judge_sequence, judge_dispatch_attempt, last_enqueued_at"
+	unpublished := insert("", "")
+	published := insert(marked, ", 7, 0, now()")
+	reset := insert(", attempts"+marked, ", 1, 8, 0, now()")
+	running := insert(", status, attempts, attempt_token, lease_until"+marked,
+		", 'running', 1, gen_random_uuid(), now() + interval '1 minute', 9, 0, now()")
+	completed := insert(", status, result, finished_at"+marked, ", 'completed', 'pass', now(), 10, 0, now()")
+
+	migrateTo(13)
+
+	for _, id := range []uuid.UUID{unpublished, published, reset} {
+		var generation uuid.UUID
+		var event proto.Event
+		var cleared, sameAge bool
+		if err := pool.QueryRow(ctx, `
+			SELECT s.dispatch_event_id, o.event,
+			       s.judge_sequence IS NULL AND s.judge_dispatch_attempt IS NULL AND s.last_enqueued_at IS NULL,
+			       o.next_attempt_at = s.created_at
+			FROM submissions s JOIN submission_outbox o ON o.submission_id = s.id AND o.event_id = s.dispatch_event_id
+			WHERE s.id = $1
+		`, id).Scan(&generation, &event, &cleared, &sameAge); err != nil {
+			t.Fatalf("query backfilled submission: %v", err)
+		}
+		data, err := proto.DecodeSubmissionCreatedV1(event)
+		if err != nil {
+			t.Fatalf("decode backfilled event: %v", err)
+		}
+		if generation == id || event.EventID() != generation.String() || data.SubmissionID != id.String() || !cleared || !sameAge {
+			t.Fatalf("submission %s: generation %s, event ID %q, payload %+v, cleared %t, ordered %t",
+				id, generation, event.EventID(), data, cleared, sameAge)
+		}
+	}
+	for id, sequence := range map[uuid.UUID]int64{running: 9, completed: 10} {
+		var untouched bool
+		if err := pool.QueryRow(ctx, `
+			SELECT dispatch_event_id IS NULL AND judge_sequence = $2 AND last_enqueued_at IS NOT NULL
+			       AND NOT EXISTS (SELECT 1 FROM submission_outbox WHERE submission_id = $1)
+			FROM submissions WHERE id = $1
+		`, id, sequence).Scan(&untouched); err != nil {
+			t.Fatalf("query legacy submission: %v", err)
+		}
+		if !untouched {
+			t.Fatalf("migration changed submission %s that was not pending", id)
+		}
+	}
+
+	migrateTo(12)
+}
+
+func TestCheckCutoverIntegration(t *testing.T) {
+	if os.Getenv("CODEDUEL_INTEGRATION") != "1" {
+		t.Skip("set CODEDUEL_INTEGRATION=1 to run integration tests")
+	}
+	admin, database := newAdminPoolAndDatabase(t)
+	t.Cleanup(func() {
+		_, _ = admin.Exec(context.Background(), "DROP DATABASE "+database+" WITH (FORCE)")
+		admin.Close()
+	})
+	testDSN := databaseDSN(t, admin, database)
+	check := func(confirmation string, allowed bool) {
+		t.Helper()
+		if err := CheckCutover(testDSN, confirmation); (err == nil) != allowed {
+			t.Fatalf("CheckCutover(%q) = %v, want allowed = %t", confirmation, err, allowed)
+		}
+	}
+
+	check("", true) // a new installation has no old pods
+
+	m, err := newMigrator(testDSN)
+	if err != nil {
+		t.Fatalf("create migrator: %v", err)
+	}
+	defer func() { _, _ = m.Close() }()
+	if err := m.Migrate(12); err != nil {
+		t.Fatalf("migrate to version 12: %v", err)
+	}
+	for _, confirmation := range []string{"", "false", "1"} {
+		check(confirmation, false)
+	}
+	if version, dirty, err := m.Version(); err != nil || version != 12 || dirty {
+		t.Fatalf("refused check left version %d, dirty %t: %v", version, dirty, err)
+	}
+	check("true", true)
+
+	if err := MigrateUp(t.Context(), testDSN); err != nil {
+		t.Fatalf("migrate across the cutover: %v", err)
+	}
+	check("false", true) // later releases deploy normally
 }
 
 func TestRemoveDevIdentitiesMigration(t *testing.T) {

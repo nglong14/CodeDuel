@@ -17,13 +17,14 @@ type Dependencies struct {
 	Logger   *slog.Logger
 	Postgres *pgxpool.Pool
 	Redis    *redis.Client
-	Bus      *bus.JetStream
+	Bus      *bus.JetStream // nil for roles that do not use the broker
 }
 
 func NewDependencies(
 	ctx context.Context,
 	cfg *config.Config,
 	logger *slog.Logger,
+	useBus bool,
 ) (*Dependencies, error) {
 	postgres, err := infrastructure.NewPostgres(ctx, cfg.Postgres.DSN)
 	if err != nil {
@@ -36,29 +37,32 @@ func NewDependencies(
 		return nil, fmt.Errorf("initialize redis: %w", err)
 	}
 
-	broker, err := bus.OpenJetStream(ctx, cfg.NATSURL, bus.JetStreamOptions{WorkAckWait: cfg.SubmissionAckWait})
-	if err != nil {
-		_ = redisClient.Close()
-		postgres.Close()
-		return nil, fmt.Errorf("initialize submission bus: %w", err)
-	}
-	if err := broker.ValidateWorkLease(ctx, cfg.Judge.AttemptLease); err != nil {
-		broker.Close()
-		_ = redisClient.Close()
-		postgres.Close()
-		return nil, err
-	}
-	return &Dependencies{
-		Bus:      broker,
+	deps := &Dependencies{
 		Config:   cfg,
 		Logger:   logger,
 		Postgres: postgres,
 		Redis:    redisClient,
-	}, nil
+	}
+	if !useBus {
+		return deps, nil
+	}
+	broker, err := bus.OpenJetStream(ctx, cfg.NATSURL, bus.JetStreamOptions{WorkAckWait: cfg.SubmissionAckWait})
+	if err != nil {
+		deps.Close()
+		return nil, fmt.Errorf("initialize submission bus: %w", err)
+	}
+	deps.Bus = broker
+	if err := broker.ValidateWorkLease(ctx, cfg.Judge.AttemptLease); err != nil {
+		deps.Close()
+		return nil, err
+	}
+	return deps, nil
 }
 
 func (d *Dependencies) Close() {
-	d.Bus.Close()
+	if d.Bus != nil {
+		d.Bus.Close()
+	}
 	_ = d.Redis.Close()
 	d.Postgres.Close()
 }

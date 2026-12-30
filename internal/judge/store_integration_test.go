@@ -30,7 +30,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		lease := 90 * time.Second
 		before := time.Now()
 
-		claim, err := store.Claim(ctx, fixture.submissionID, token, lease)
+		claim, err := store.Claim(ctx, fixture.submissionID, deliveredEvent{}, token, lease)
 		if err != nil {
 			t.Fatalf("Claim pending submission: %v", err)
 		}
@@ -72,7 +72,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 			t.Fatalf("lease_until = %v, want approximately now + %v", leaseUntil, lease)
 		}
 
-		duplicate, err := store.Claim(ctx, fixture.submissionID, uuid.New(), lease)
+		duplicate, err := store.Claim(ctx, fixture.submissionID, deliveredEvent{}, uuid.New(), lease)
 		if err != nil {
 			t.Fatalf("Claim live running submission: %v", err)
 		}
@@ -139,7 +139,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		if _, err := pool.Exec(ctx, "UPDATE matches SET status = 'finished', winner_id = $1 WHERE id = $2", fixture.players[1], fixture.matchID); err != nil {
 			t.Fatalf("finish match before retry: %v", err)
 		}
-		reconstructed, err := store.Claim(ctx, fixture.submissionID, uuid.New(), time.Minute)
+		reconstructed, err := store.Claim(ctx, fixture.submissionID, deliveredEvent{}, uuid.New(), time.Minute)
 		if err != nil {
 			t.Fatalf("Claim completed submission: %v", err)
 		}
@@ -413,7 +413,7 @@ func judgeStoreIntegrationClaimForTest(
 	fixture judgeStoreIntegrationFixture,
 ) claimedSubmission {
 	t.Helper()
-	claim, err := store.Claim(context.Background(), fixture.submissionID, uuid.New(), time.Minute)
+	claim, err := store.Claim(context.Background(), fixture.submissionID, deliveredEvent{}, uuid.New(), time.Minute)
 	if err != nil {
 		t.Fatalf("Claim fixture submission: %v", err)
 	}

@@ -130,7 +130,13 @@ func TestJetStreamProvisionAndResume(t *testing.T) {
 			t.Fatal(err)
 		}
 		info := stream.CachedInfo()
-		if info.Config.MaxAge != streamMaxAge || info.Config.MaxMsgs != streamMaxMsgs || info.Config.MaxBytes != streamMaxBytes {
+		// Queued jobs never expire, and neither do the advisories that recover them.
+		wantDiscard, wantMsgs, wantBytes := jetstream.DiscardNew, int64(streamMaxMsgs), int64(streamMaxBytes)
+		if name == advisoryStream {
+			wantDiscard, wantMsgs, wantBytes = jetstream.DiscardOld, -1, -1
+		}
+		if info.Config.MaxAge != 0 || info.Config.Discard != wantDiscard ||
+			info.Config.MaxMsgs != wantMsgs || info.Config.MaxBytes != wantBytes {
 			t.Fatalf("%s storage bounds = %s, %d, %d", name, info.Config.MaxAge, info.Config.MaxMsgs, info.Config.MaxBytes)
 		}
 	}
@@ -182,6 +188,104 @@ func TestJetStreamProvisionAndResume(t *testing.T) {
 	}
 	if _, err := reopened.jobs.GetMsg(ctx, 1); !errors.Is(err, jetstream.ErrMsgNotFound) {
 		t.Fatalf("acknowledged job still in work queue: %v", err)
+	}
+}
+
+// Reopening updates an existing work stream without losing queued jobs.
+func TestJetStreamDisablesWorkExpiryInPlace(t *testing.T) {
+	b, url := jetStreamIntegration(t, JetStreamOptions{})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	config := b.jobs.CachedInfo().Config
+	config.MaxAge, config.Discard = streamMaxAge, jetstream.DiscardOld
+	if _, err := b.js.UpdateStream(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	work := submissionEvent(t)
+	publishEvent(t, b, work)
+	b.Close()
+
+	reopened, err := openJetStream(ctx, url, JetStreamOptions{}, b.namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	got := reopened.jobs.CachedInfo().Config
+	if got.MaxAge != 0 || got.Discard != jetstream.DiscardNew {
+		t.Fatalf("work stream = age %s, discard %v", got.MaxAge, got.Discard)
+	}
+	job := receive(t, reopened.Worker())
+	if job.Event.EventID() != work.EventID() || !bytes.Equal(job.Event.Payload, work.Payload) {
+		t.Fatalf("queued job changed: %+v", job.Event)
+	}
+	if err := job.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The dead-letter handler can be offline for longer than any retention window.
+// Losing an advisory would strand its job in the work queue.
+func TestJetStreamRetainsAdvisoriesUntilHandled(t *testing.T) {
+	options := JetStreamOptions{WorkAckWait: 150 * time.Millisecond, WorkMaxDeliver: 1}
+	b, url := jetStreamIntegration(t, options)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	// The previous release aged advisories out after a day and dropped the oldest.
+	old, err := b.js.Stream(ctx, b.stream(advisoryStream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := old.CachedInfo().Config
+	config.MaxAge, config.MaxMsgs, config.MaxBytes = streamMaxAge, streamMaxMsgs, streamMaxBytes
+	if _, err := b.js.UpdateStream(ctx, config); err != nil {
+		t.Fatal(err)
+	}
+	exhaust := func(b *JetStream) {
+		t.Helper()
+		publishEvent(t, b, submissionEvent(t))
+		receive(t, b.Worker())
+		// A pending pull prompts the broker to check the expired delivery.
+		pull, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+		defer stop()
+		if _, err := b.Worker().Receive(pull); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected exhaustion, got %v", err)
+		}
+	}
+	exhaust(b)
+	b.Close()
+
+	reopened, err := openJetStream(ctx, url, options, b.namespace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	advisories, err := reopened.js.Stream(ctx, b.stream(advisoryStream))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := advisories.CachedInfo().Config; got.MaxAge != 0 || got.MaxMsgs != -1 || got.MaxBytes != -1 {
+		t.Fatalf("advisory retention = age %s, messages %d, bytes %d", got.MaxAge, got.MaxMsgs, got.MaxBytes)
+	}
+	exhaust(reopened)
+
+	handled := 0
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	err = reopened.RunDeadLetters(runCtx, func(context.Context, proto.Event) error {
+		if handled++; handled == 2 {
+			time.AfterFunc(500*time.Millisecond, stop) // let the source deletion and ack finish
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || handled != 2 {
+		t.Fatalf("handled %d exhausted jobs: %v", handled, err)
+	}
+	jobs, err := reopened.jobs.Info(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobs.State.Msgs != 0 {
+		t.Fatalf("%d exhausted jobs still hold queue capacity", jobs.State.Msgs)
 	}
 }
 

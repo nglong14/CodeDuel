@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/nglong14/CodeDuel/internal/bus"
@@ -102,25 +103,51 @@ func TestReaperLeaseReclaimIntegration(t *testing.T) {
 	})
 }
 
-func dispatchedFixture(t *testing.T, pool *pgxpool.Pool) (reaperIntegrationFixtureState, proto.Event, *submission.Dispatcher, *bus.Memory) {
+// dispatchedFixture returns a pending submission whose current generation has
+// been published as stream sequence 1.
+func dispatchedFixture(t *testing.T, pool *pgxpool.Pool) (reaperIntegrationFixtureState, proto.Event, *submission.Relay, *bus.Memory) {
 	t.Helper()
 	fixture := reaperIntegrationFixture(t, pool, reaperFixtureOpts{MatchStatus: "active", Deadline: time.Hour})
+	// Rows left by earlier tests would take this queue's sequences.
+	if _, err := pool.Exec(t.Context(), "DELETE FROM submission_outbox"); err != nil {
+		t.Fatal(err)
+	}
+	enqueueGeneration(t, pool, fixture.submissionID)
 	queue := bus.NewMemory()
-	dispatcher, err := submission.NewDispatcher(pool, queue, time.Minute, 32)
+	relay, err := submission.NewRelay(slog.New(slog.DiscardHandler), pool, queue, time.Minute, 32)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := dispatcher.Dispatch(t.Context(), fixture.submissionID); err != nil {
+	return fixture, publishOutbox(t, relay, queue, "1"), relay, queue
+}
+
+func enqueueGeneration(t *testing.T, pool *pgxpool.Pool, id uuid.UUID) uuid.UUID {
+	t.Helper()
+	eventID := uuid.New()
+	if err := pgx.BeginFunc(t.Context(), pool, func(tx pgx.Tx) error {
+		return submission.Enqueue(t.Context(), tx, id, eventID)
+	}); err != nil {
 		t.Fatal(err)
+	}
+	return eventID
+}
+
+func publishOutbox(t *testing.T, relay *submission.Relay, queue *bus.Memory, sequence string) proto.Event {
+	t.Helper()
+	if published, err := relay.DispatchPending(t.Context()); err != nil || published != 1 {
+		t.Fatalf("published %d events: %v", published, err)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	first, err := queue.Worker().Receive(ctx)
+	delivery, err := queue.Worker().Receive(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first.Event.Metadata[bus.HeaderSourceSequence] = "1"
-	return fixture, first.Event, dispatcher, queue
+	if err := delivery.Ack(ctx); err != nil {
+		t.Fatal(err)
+	}
+	delivery.Event.Metadata[bus.HeaderSourceSequence] = sequence
+	return delivery.Event
 }
 
 func TestDeadLetterDispositionIntegration(t *testing.T) {
@@ -220,36 +247,95 @@ func TestDeadLetterFencingIntegration(t *testing.T) {
 	pool := reaperIntegrationPostgres(t)
 	svc, _ := newReaperIntegrationService(t, pool)
 	ctx := t.Context()
-	t.Run("newer publication", func(t *testing.T) {
-		f, event, d, q := dispatchedFixture(t, pool)
-		q.Advance(time.Hour)
-		if err := d.Dispatch(ctx, f.submissionID); err != nil {
+	t.Run("superseded generation", func(t *testing.T) {
+		f, old, relay, queue := dispatchedFixture(t, pool)
+		enqueueGeneration(t, pool, f.submissionID)
+		if err := svc.handleDeadLetter(ctx, old); err != nil {
 			t.Fatal(err)
 		}
-		if err := svc.handleDeadLetter(ctx, event); err != nil {
+		current := publishOutbox(t, relay, queue, "2")
+		if err := svc.handleDeadLetter(ctx, old); err != nil {
 			t.Fatal(err)
 		}
 		assertSubmissionLifecycle(t, pool, f.submissionID, "pending", nil, nil, 0)
-		event.Metadata[bus.HeaderSourceSequence] = "2"
-		if err := svc.handleDeadLetter(ctx, event); err != nil {
+		if err := svc.handleDeadLetter(ctx, current); err != nil {
 			t.Fatal(err)
 		}
 		failed, kind := "failed", "infrastructure_error"
 		assertSubmissionLifecycle(t, pool, f.submissionID, "completed", &failed, &kind, 0)
 	})
-	t.Run("reset and deduplicated publish", func(t *testing.T) {
-		f, event, d, _ := dispatchedFixture(t, pool)
+	t.Run("exhausted with unrecorded publication starts a new generation", func(t *testing.T) {
+		f, old, relay, queue := dispatchedFixture(t, pool)
+		// The broker accepted this generation but the relay never committed.
+		if _, err := pool.Exec(ctx, `
+			UPDATE submissions SET judge_sequence = NULL, judge_dispatch_attempt = NULL, last_enqueued_at = NULL
+			WHERE id = $1
+		`, f.submissionID); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 { // a repeated advisory is superseded
+			if err := svc.handleDeadLetter(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+		}
+		assertSubmissionLifecycle(t, pool, f.submissionID, "pending", nil, nil, 0)
+		current := publishOutbox(t, relay, queue, "2")
+		if current.EventID() == old.EventID() {
+			t.Fatal("exhausted generation was published again")
+		}
+		if err := svc.handleDeadLetter(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		failed, kind := "failed", "infrastructure_error"
+		assertSubmissionLifecycle(t, pool, f.submissionID, "completed", &failed, &kind, 0)
+	})
+	t.Run("lease reset starts a new generation", func(t *testing.T) {
+		f, old, relay, queue := dispatchedFixture(t, pool)
 		applySubmissionState(t, pool, f.submissionID, reaperFixtureOpts{SubmissionStatus: "running", Attempts: 1, LeaseAge: -time.Second})
 		if err := svc.tick(ctx); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.Dispatch(ctx, f.submissionID); err != nil {
+		var generation, queued uuid.UUID
+		var cleared bool
+		if err := pool.QueryRow(ctx, `
+			SELECT s.dispatch_event_id, o.event_id,
+			       s.judge_sequence IS NULL AND s.judge_dispatch_attempt IS NULL AND s.last_enqueued_at IS NULL
+			FROM submissions s JOIN submission_outbox o ON o.submission_id = s.id
+			WHERE s.id = $1
+		`, f.submissionID).Scan(&generation, &queued, &cleared); err != nil {
 			t.Fatal(err)
 		}
-		if err := svc.handleDeadLetter(ctx, event); err != nil {
+		if generation != queued || generation.String() == old.EventID() || !cleared {
+			t.Fatalf("generation %s, queued %s, previous %s, markers cleared %t", generation, queued, old.EventID(), cleared)
+		}
+		if err := svc.handleDeadLetter(ctx, old); err != nil {
+			t.Fatal(err)
+		}
+		current := publishOutbox(t, relay, queue, "2")
+		if current.EventID() != generation.String() {
+			t.Fatalf("published %s, want %s", current.EventID(), generation)
+		}
+		if err := svc.handleDeadLetter(ctx, old); err != nil {
 			t.Fatal(err)
 		}
 		assertSubmissionLifecycle(t, pool, f.submissionID, "pending", nil, nil, 1)
+		if err := svc.handleDeadLetter(ctx, current); err != nil {
+			t.Fatal(err)
+		}
+		failed, kind := "failed", "infrastructure_error"
+		assertSubmissionLifecycle(t, pool, f.submissionID, "completed", &failed, &kind, 1)
+	})
+	t.Run("legacy publication", func(t *testing.T) {
+		f, event, _, _ := dispatchedFixture(t, pool)
+		if _, err := pool.Exec(ctx, "UPDATE submissions SET dispatch_event_id = NULL WHERE id = $1", f.submissionID); err != nil {
+			t.Fatal(err)
+		}
+		event.Metadata[proto.HeaderEventID] = f.submissionID.String()
+		if err := svc.handleDeadLetter(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+		failed, kind := "failed", "infrastructure_error"
+		assertSubmissionLifecycle(t, pool, f.submissionID, "completed", &failed, &kind, 0)
 	})
 	t.Run("missing opponent", func(t *testing.T) {
 		f, event, _, _ := dispatchedFixture(t, pool)

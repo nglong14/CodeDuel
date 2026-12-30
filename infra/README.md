@@ -118,6 +118,74 @@ not automatically running down migrations. Immutable tags prevent overwrites, no
 deletion: retain all four images for every supported rollback release, and review
 ECR lifecycle retention before relying on old tags.
 
+## Coordinated cutover: submission outbox (migration `000013`)
+
+The release that adds `000013_submission_outbox` cannot run beside the previous
+one. An old Reaper or Match publishes a reset submission under its old event ID,
+which the new Judge acknowledges as superseded, leaving it pending. A cutover
+stops Gateway, Match, Judge, and Reaper, so the API and WebSockets are down until
+the new pods are ready.
+
+A normal deployment cannot apply it to an existing database. The `migrate` role
+refuses to unless `COORDINATED_CUTOVER=true` confirms that the pods are stopped,
+and only a cutover sets that. So after the merge, the push run of **Deploy** fails
+at the dev migration Job, once the script's 240-second wait ends. The old
+workloads keep running and prod is skipped. Every later normal deployment to an
+environment fails the same way until that environment is cut over.
+
+1. Take a database snapshot.
+2. Run **Deploy** manually with `coordinated_cutover` checked. It cuts over dev,
+   then prod after approval. From an operator shell, the equivalent is:
+
+   ```sh
+   COORDINATED_CUTOVER=true make deploy-dev RELEASE=<full-sha>
+   COORDINATED_CUTOVER=true make deploy-prod RELEASE=<the-same-full-sha>
+   ```
+
+   The script publishes, renders, and preflights the release before it scales the
+   four deployments to zero, waits for their pods to terminate, migrates, and
+   applies the release manifests, which restore the replica counts.
+3. Watch the backlog return to zero. Match exports
+   `codeduel_submission_outbox_backlog` and
+   `codeduel_submission_outbox_oldest_age_seconds` when `CODEDUEL_METRICS_ADDR`
+   is set; every replica reports the same table, so aggregate with `max`. The EKS
+   manifests do not set it, so there query the database and watch Match logs for
+   `retry submission publish`:
+
+   ```sql
+   SELECT count(*), now() - min(created_at) AS oldest FROM submission_outbox;
+   ```
+
+If the script fails after stopping the pods, they stay stopped. Fix the cause and
+run the cutover again. A failed cutover Job remains for five minutes and is not
+rerun by applying it again, so wait or delete it first:
+`kubectl delete job -n codeduel-<env> migrate-<sha>-cutover`. The migration is
+one transaction, but a failure leaves
+`schema_migrations` marked dirty at version 13: confirm `submission_outbox` does
+not exist, then set the row back to version 12 and `dirty = false`.
+
+New installations need none of this; an ordinary deployment applies `000013`.
+
+### Rolling back
+
+The schema change is additive, so the previous application code runs against it.
+Do not run the down migration. The previous release's image cannot be redeployed
+as it is, because its migration Job rejects schema version 13. Instead, revert the
+application changes on `main`, keeping both `000013` migration files and the
+deployment tooling, and release that commit with a coordinated cutover; mixed
+pods are unsafe in this direction too. The old code restores the 24-hour age limit
+and discard-old policy on `SUBMISSIONS`, which removes older queued messages. Its
+Match republishes pending submissions from PostgreSQL.
+
+To roll forward again, stop the four deployments first. The `migrate` role does
+not refuse a normal deployment here, because the schema is already at `000013`, so
+disable **Deploy** before merging the roll-forward. In one transaction, run
+`DELETE FROM submission_outbox;` followed by the `UPDATE` and `INSERT` statements
+from
+[`000013_submission_outbox.up.sql`](../internal/infrastructure/migrations/000013_submission_outbox.up.sql),
+then deploy. Without this, pending submissions published by the old code can stay
+pending forever.
+
 ## Database protection and recovery
 
 The shared RDS instance has Pulumi protection, AWS deletion protection, seven-day

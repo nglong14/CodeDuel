@@ -196,6 +196,7 @@ func TestAcceptConcurrentRetryIntegration(t *testing.T) {
 	if count != 1 {
 		t.Fatalf("submission count = %d, want 1", count)
 	}
+	assertCount(t, pool, "submission_outbox", 1)
 }
 
 func TestMembershipConstraintsIntegration(t *testing.T) {
